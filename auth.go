@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"errors"
+	"net/http"
 	"strings"
 )
 
@@ -20,4 +24,56 @@ func parseAuthFlag(s string) (string, error) {
 	}
 
 	return s, nil
+}
+
+// The two ways a request can fail authentication. The log tells them apart:
+// missing credentials are normal (a browser's first try, before it asks the
+// user), invalid ones are worth a look.
+var (
+	errMissingCredentials = errors.New("missing credentials")
+	errBadCredentials     = errors.New("invalid credentials")
+)
+
+// checkAuth reports whether req carries the credentials in p.Auth in its
+// Proxy-Authorization header (Basic scheme). It returns nil when they match
+// or when authentication is off, errMissingCredentials when the header is
+// absent or empty, and errBadCredentials for anything else.
+func (p *Proxy) checkAuth(req *http.Request) error {
+	if p.Auth == "" {
+		return nil
+	}
+
+	proxyAuthorization := req.Header.Get("Proxy-Authorization")
+	if proxyAuthorization == "" {
+		return errMissingCredentials
+	}
+
+	scheme, credentials, _ := strings.Cut(proxyAuthorization, " ")
+	if credentials == "" {
+		return errBadCredentials
+	}
+
+	if !strings.EqualFold(strings.TrimSpace(scheme), "basic") {
+		return errBadCredentials
+	}
+
+	credentials = strings.TrimSpace(credentials)
+	if credentials == "" {
+		return errBadCredentials
+	}
+
+	inputData, err := base64.StdEncoding.DecodeString(credentials)
+	if err != nil {
+		return errBadCredentials
+	}
+
+	shaInput, shaAuth := sha256.Sum256(inputData), sha256.Sum256([]byte(p.Auth))
+
+	isShaValid := subtle.ConstantTimeCompare(shaInput[:], shaAuth[:])
+
+	if isShaValid == 0 {
+		return errBadCredentials
+	}
+
+	return nil
 }
