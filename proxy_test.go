@@ -27,6 +27,9 @@ func TestNewProxyDefaults(t *testing.T) {
 	if p.Dial != nil {
 		t.Errorf("Dial should start as nil")
 	}
+	if p.Auth != "" {
+		t.Errorf("Auth = %q, want empty (authentication off by default)", p.Auth)
+	}
 }
 
 func TestStatusForDialError(t *testing.T) {
