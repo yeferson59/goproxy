@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -58,6 +59,10 @@ func (l *Logger) TunnelClosed(target string, up, down int64, elapsed time.Durati
 
 // Headers dumps the headers under a title, one line per value. It's used
 // with -v to see what changes at each hop.
+//
+// Proxy-Authorization is printed redacted: its value is the client's
+// user:password in base64, which anyone can decode, and -v output often ends
+// up in journald or a terminal scrollback.
 func (l *Logger) Headers(title string, h http.Header) {
 	// A Go map has no order: sorting the keys makes two dumps of the same
 	// headers look identical, so they can be compared by eye.
@@ -76,9 +81,25 @@ func (l *Logger) Headers(title string, h http.Header) {
 
 	for _, k := range keys {
 		for _, v := range h[k] {
+			if k == "Proxy-Authorization" {
+				v = redactCredentials(v)
+			}
+
 			fmt.Fprintf(l.out, "    %s: %s\n", k, v)
 		}
 	}
+}
+
+// redactCredentials hides the credentials in an authorization value but keeps
+// its scheme ("Basic [redacted]"), so the dump still shows that credentials
+// arrived and of which kind. A value with no scheme is hidden entirely.
+func redactCredentials(v string) string {
+	scheme, _, found := strings.Cut(v, " ")
+	if !found {
+		return "[redacted]"
+	}
+
+	return scheme + " [redacted]"
 }
 
 // Errorf logs an error that isn't tied to a specific request.
