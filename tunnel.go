@@ -24,7 +24,8 @@ func closeWrite(c net.Conn) {
 }
 
 // tunnel serves a CONNECT: it dials req.Host ("host:port"; without a port
-// the client gets 400), replies "200 Connection Established" and copies raw
+// the client gets 400; with a port outside ConnectPorts, 403 before anything
+// is dialed), replies "200 Connection Established" and copies raw
 // bytes in both directions until both sides are done. It never looks at the
 // bytes, so the TLS session runs end to end between the client and the
 // target.
@@ -51,6 +52,16 @@ func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 		writeError(client, http.StatusBadRequest, msg)
 
 		p.Log.HTTPError(http.MethodConnect, target, http.StatusBadRequest, errors.New(msg))
+
+		return
+	}
+
+	if !p.connectPortAllowed(port) {
+		msg := fmt.Sprintf("CONNECT to port %s not allowed", port)
+
+		writeError(client, http.StatusForbidden, msg)
+
+		p.Log.HTTPError(http.MethodConnect, target, http.StatusForbidden, errors.New(msg))
 
 		return
 	}

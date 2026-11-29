@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -32,6 +33,9 @@ func TestNewProxyDefaults(t *testing.T) {
 	}
 	if len(p.Allow) != 0 {
 		t.Errorf("Allow = %v, want empty (every client allowed by default)", p.Allow)
+	}
+	if !slices.Equal(p.ConnectPorts, []int{443}) {
+		t.Errorf("ConnectPorts = %v, want [443] (CONNECT only to HTTPS by default)", p.ConnectPorts)
 	}
 }
 

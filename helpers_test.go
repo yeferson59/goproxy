@@ -43,7 +43,9 @@ func startProxy(t *testing.T, configure func(*Proxy)) (addr string, logs *syncBu
 
 // startProxyOn is startProxy listening on laddr, for the tests that need
 // another address, such as 0.0.0.0. The timeouts are shorter than the real
-// ones, so a failing test doesn't hang for a minute.
+// ones, so a failing test doesn't hang for a minute. The destination policy
+// is off, because the test targets listen on 127.0.0.1 on random ports;
+// the tests of the policy turn it back on in configure.
 func startProxyOn(t *testing.T, laddr string, configure func(*Proxy)) (addr string, logs *syncBuffer) {
 	t.Helper()
 	ln, err := net.Listen("tcp", laddr)
@@ -54,6 +56,7 @@ func startProxyOn(t *testing.T, laddr string, configure func(*Proxy)) (addr stri
 	p := NewProxy(NewLogger(logs))
 	p.DialTimeout = 2 * time.Second
 	p.IdleTimeout = 5 * time.Second
+	p.ConnectPorts = nil
 	if configure != nil {
 		configure(p)
 	}

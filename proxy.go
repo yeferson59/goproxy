@@ -21,6 +21,11 @@ type Proxy struct {
 	// connection from any other address is closed before anything is read.
 	// Empty means every client is allowed.
 	Allow []*net.IPNet
+	// ConnectPorts lists the ports a CONNECT may reach (-connect-ports).
+	// Any other port gets 403 before anything is dialed, so the tunnel
+	// can't be used to reach mail servers or other non-HTTPS services.
+	// Empty means any port.
+	ConnectPorts []int
 	// DialTimeout limits how long dialing the target may take.
 	DialTimeout time.Duration
 	// IdleTimeout closes the connection to a client that doesn't send a new
@@ -32,13 +37,14 @@ type Proxy struct {
 	Dial func(addr string) (net.Conn, error)
 }
 
-// NewProxy creates a Proxy with the default timeouts: 10 s to dial the
-// target and 60 s of client inactivity between requests.
+// NewProxy creates a Proxy with the defaults: CONNECT only to port 443,
+// 10 s to dial the target and 60 s of client inactivity between requests.
 func NewProxy(log *Logger) *Proxy {
 	return new(Proxy{
-		Log:         log,
-		DialTimeout: 10 * time.Second,
-		IdleTimeout: 60 * time.Second,
+		Log:          log,
+		ConnectPorts: []int{443},
+		DialTimeout:  10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	})
 }
 
