@@ -13,9 +13,9 @@ import (
 )
 
 func main() {
-	open := flag.Bool("open", false, "run without -auth or -allow on a non-loopback address (an open proxy)")
 	addr := flag.String("addr", "127.0.0.1:8080", "address the proxy listens on")
 	verbose := flag.Bool("v", false, "print the headers of every request and response")
+	open := flag.Bool("open", false, "run without -auth or -allow on a non-loopback address (an open proxy)")
 	authFlag := flag.String("auth", "", "require clients to authenticate as user:password (Basic)")
 	allowFlag := flag.String("allow", "", "only accept clients from these comma-separated CIDRs or IPs")
 	flag.Parse()
@@ -68,6 +68,7 @@ func main() {
 	ln, err := net.ListenTCP("tcp", tcpAddr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cannot listen:", err)
+
 		os.Exit(1)
 	}
 
@@ -89,6 +90,7 @@ func main() {
 	fmt.Println("goproxy listening on", ln.Addr())
 	if err := p.Serve(ln); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
+
 		os.Exit(1)
 	}
 }
