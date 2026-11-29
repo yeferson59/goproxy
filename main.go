@@ -70,3 +70,16 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+// runsOpen reports whether listening on addr with these -auth and -allow
+// values would accept clients from other machines with nothing to stop
+// them. A missing or unspecified IP (":8080", "0.0.0.0") means every
+// interface, so it counts as exposed; only loopback keeps other machines
+// out on its own.
+func runsOpen(addr *net.TCPAddr, auth string, allow []*net.IPNet) bool {
+	if auth != "" || len(allow) > 0 || addr.IP.IsLoopback() {
+		return false
+	}
+
+	return true
+}
