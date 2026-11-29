@@ -39,21 +39,24 @@ Press `Ctrl+C` to stop the proxy.
 ## Usage
 
 ```sh
-go run . [-addr host:port] [-v]
+go run . [-addr host:port] [-v] [-auth user:password]
 # or build a binary (it is git-ignored)
 go build -o goproxy . && ./goproxy -v
 ```
 
-| Flag    | Default          | Description                                                                                                 |
-| ------- | ---------------- | ----------------------------------------------------------------------------------------------------------- |
-| `-addr` | `127.0.0.1:8080` | Address the proxy listens on.                                                                               |
-| `-v`    | off              | Print the full headers of every HTTP request and response, before and after hop-by-hop headers are removed. |
+| Flag    | Default          | Description                                                                                                    |
+| ------- | ---------------- | -------------------------------------------------------------------------------------------------------------- |
+| `-addr` | `127.0.0.1:8080` | Address the proxy listens on.                                                                                  |
+| `-v`    | off              | Print the full headers of every HTTP request and response, before and after hop-by-hop headers are removed.    |
+| `-auth` | off              | Require every client to send `user:password` with Basic authentication. See [Authentication](#authentication). |
 
 > [!WARNING]
-> The proxy has no authentication. It listens on `127.0.0.1` by default so
-> it can't be used as an open proxy by anyone on your network. Think twice
-> before binding it to `0.0.0.0`. Authentication and a client allowlist are
-> planned in [Phase 1 of the roadmap](ROADMAP.md#phase-1-safe-to-expose).
+> Authentication is off unless you pass `-auth`. The proxy listens on
+> `127.0.0.1` by default so it can't be used as an open proxy by anyone on
+> your network. Don't bind it to `0.0.0.0` without `-auth`. Even with it, an
+> authenticated client can reach anything the host can reach, including
+> private addresses. A client allowlist and a destination policy are planned
+> in [Phase 1 of the roadmap](ROADMAP.md#phase-1-safe-to-expose).
 
 **Using it from a browser:** set the HTTP and HTTPS proxy to
 `127.0.0.1:8080`. On Windows that's _Settings → Network & internet → Proxy →
@@ -61,6 +64,39 @@ Manual proxy setup_ (see the [screenshot](evidences/proxy_config_windows.png));
 Firefox has its own network settings. When running under WSL2, a Windows
 browser can usually reach WSL's `localhost`. Remove the proxy setting when
 you're done.
+
+## Authentication
+
+With `-auth user:password`, every request and every `CONNECT` must carry
+those credentials in a `Proxy-Authorization: Basic …` header. Anything else
+gets `407 Proxy Authentication Required` with
+`Proxy-Authenticate: Basic realm="goproxy"`, and the connection is closed.
+The check runs on each request, so credentials sent once don't cover the
+next request on the same connection.
+
+```sh
+go run . -auth user:pass
+```
+
+```sh
+curl -I -x http://127.0.0.1:8080 http://example.com/            # 407
+curl -I -x http://user:pass@127.0.0.1:8080 http://example.com/  # 200
+```
+
+The password may contain `:`, since everything after the first `:` belongs
+to it. goproxy refuses to start when the value has no `:`, or when the user
+or the password is empty, so `-auth "admin:$PASS"` with `PASS` unset stops
+the proxy instead of leaving it protected by an empty password. With `-v`,
+the header dump shows `Proxy-Authorization: Basic [redacted]`, and the
+credentials are never written to the log.
+
+> [!WARNING]
+> Basic authentication isn't encryption. The user and password travel in
+> base64, readable by anyone who can see the traffic between the client and
+> the proxy, so use it on a network you trust. A password given on the
+> command line is also visible to other users in `ps`, and it's stored in the
+> systemd unit when goproxy runs as a service. A users file, planned for
+> later, will fix that.
 
 ## Reading the log
 
@@ -74,6 +110,8 @@ then the result.
 | `CONNECT example.com:443  tunnel open`              | Tunnel opened                                                            |
 | `CONNECT example.com:443  closed  1KB↑ 6KB↓  196ms` | Tunnel closed: bytes client → target (↑), target → client (↓), duration  |
 | `GET http://nothere.invalid/  502  dial tcp: …`     | The proxy answered with an error itself (400, 502 or 504) and the reason |
+| `GET http://example.com/  407  missing credentials` | Rejected by `-auth`: no `Proxy-Authorization` header                     |
+| `GET http://example.com/  407  invalid credentials` | Rejected by `-auth`: the header is there but isn't valid                 |
 | `ERROR …`                                           | An error not tied to one request, such as a malformed request            |
 
 With `-v`, each forwarded request also prints four header blocks:
@@ -304,6 +342,12 @@ server for `CONNECT`), so they don't need internet access. They cover:
   first.
 - **Connection handling:** concurrent clients, malformed requests (`400`),
   idle clients being closed, and clean shutdown when the listener closes.
+- **Authentication:** validating the `-auth` value; every shape of
+  `Proxy-Authorization` (missing, wrong scheme, bad base64, wrong user or
+  password, the scheme in any case, a non-ASCII password); the exact `407`
+  response; forwarding and `CONNECT` with and without credentials; the check
+  running on every request; the header never reaching the target; and the
+  password never appearing in the log.
 
 ## Project layout
 
@@ -312,6 +356,7 @@ server for `CONNECT`), so they don't need internet access. They cover:
 | `main.go`    | Flags, listener, `Ctrl+C` / `SIGTERM` shutdown                              |
 | `proxy.go`   | `Proxy` type, timeouts, dialing the target, mapping dial errors to 502/504  |
 | `conn.go`    | Accept loop, per-connection request loop, reading requests, error responses |
+| `auth.go`    | `-auth` parsing, checking `Proxy-Authorization`, the `407` response         |
 | `forward.go` | Hop-by-hop header removal and plain HTTP forwarding                         |
 | `tunnel.go`  | `CONNECT` tunnel and bidirectional copy                                     |
 | `logging.go` | Log line format                                                             |
@@ -326,9 +371,9 @@ Not supported yet, with the roadmap phase that plans it:
 
 - **Inspecting HTTPS content.** Tunnels are opaque. Reading HTTPS needs a
   local certificate authority and per-host certificates (MITM). _Phase 4._
-- Proxy authentication, a client allowlist, a destination policy for
-  `CONNECT`, and limits on header size, upstream response time and concurrent
-  connections. _Phase 1._
+- A users file for authentication, a client allowlist, a destination policy
+  for `CONNECT`, and limits on header size, upstream response time and
+  concurrent connections. _Phase 1._
 - A configuration file, configurable timeouts, structured logs and graceful
   shutdown. _Phase 2._
 - Reusing connections to target servers, the `Via` header and WebSocket over
