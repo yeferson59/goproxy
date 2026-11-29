@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"syscall"
 	"time"
 )
 
@@ -21,6 +22,16 @@ type Proxy struct {
 	// connection from any other address is closed before anything is read.
 	// Empty means every client is allowed.
 	Allow []*net.IPNet
+	// ConnectPorts lists the ports a CONNECT may reach (-connect-ports).
+	// Any other port gets 403 before anything is dialed, so the tunnel
+	// can't be used to reach mail servers or other non-HTTPS services.
+	// Empty means any port.
+	ConnectPorts []int
+	// AllowPrivate lets the proxy connect to loopback, private, link-local
+	// and other non-public addresses, and to this host's own addresses
+	// (-allow-private). When false, a client can't use the proxy to reach
+	// the network it runs on or the cloud metadata service.
+	AllowPrivate bool
 	// DialTimeout limits how long dialing the target may take.
 	DialTimeout time.Duration
 	// IdleTimeout closes the connection to a client that doesn't send a new
@@ -32,33 +43,48 @@ type Proxy struct {
 	Dial func(addr string) (net.Conn, error)
 }
 
-// NewProxy creates a Proxy with the default timeouts: 10 s to dial the
-// target and 60 s of client inactivity between requests.
+// NewProxy creates a Proxy with the defaults: CONNECT only to port 443,
+// 10 s to dial the target and 60 s of client inactivity between requests.
 func NewProxy(log *Logger) *Proxy {
 	return new(Proxy{
-		Log:         log,
-		DialTimeout: 10 * time.Second,
-		IdleTimeout: 60 * time.Second,
+		Log:          log,
+		ConnectPorts: []int{443},
+		DialTimeout:  10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	})
 }
 
-// dial opens the TCP connection to the target addr ("host:port").
+// dial opens the TCP connection to the target addr ("host:port"). The
+// destination policy runs as the dialer's Control hook, on each resolved IP
+// right before connect(), so a refused address is never connected to.
 func (p *Proxy) dial(addr string) (net.Conn, error) {
 	if p.Dial != nil {
 		return p.Dial(addr)
 	}
 
-	return net.DialTimeout("tcp", addr, p.DialTimeout)
+	dialer := net.Dialer{
+		Timeout: p.DialTimeout,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			return p.checkDestination(address)
+		},
+	}
+
+	return dialer.Dial("tcp", addr)
 }
 
 // statusForDialError maps a failure to reach the target to the status code
-// the client sees: 504 if the dial timed out, 502 for everything else (DNS,
-// connection refused, network unreachable).
+// the client sees: 403 if the destination policy refused the address, 504
+// if the dial timed out, 502 for everything else (DNS, connection refused,
+// network unreachable).
 func statusForDialError(err error) int {
 	// net.Error is the interface Go's network errors implement.
 	// Timeout() tells "the target didn't answer in time" apart from "the
 	// target said no" or "the name doesn't exist".
 	var netErr net.Error
+
+	if errors.Is(err, errForbiddenDestination) {
+		return http.StatusForbidden
+	}
 
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return http.StatusGatewayTimeout

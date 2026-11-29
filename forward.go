@@ -38,8 +38,9 @@ func removeHopByHop(h http.Header) {
 // Every request gets a new connection to the target, which is asked to close
 // it afterwards. That's the simplest flow to follow, at the cost of a TCP
 // handshake per request. Errors are answered by the proxy itself: 400 for a
-// URL that isn't absolute http://, 502 or 504 when the target can't be
-// reached, and 502 when it doesn't send a valid response.
+// URL that isn't absolute http://, 403 when the destination policy refuses
+// the address, 502 or 504 when the target can't be reached, and 502 when it
+// doesn't send a valid response.
 func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 	start := time.Now()
 	target := req.URL.String()
@@ -79,7 +80,11 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 	if err != nil {
 		status := statusForDialError(err)
 
-		writeError(client, status, err.Error())
+		if status == http.StatusForbidden {
+			writeError(client, status, errForbiddenDestination.Error())
+		} else {
+			writeError(client, status, err.Error())
+		}
 
 		p.Log.HTTPError(req.Method, target, status, err)
 

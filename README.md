@@ -40,25 +40,27 @@ Press `Ctrl+C` to stop the proxy.
 
 ```sh
 go run . [-addr host:port] [-v] [-auth user:password] [-allow list] [-open]
+         [-connect-ports list] [-allow-private]
 # or build a binary (it is git-ignored)
 go build -o goproxy . && ./goproxy -v
 ```
 
-| Flag     | Default          | Description                                                                                                    |
-| -------- | ---------------- | -------------------------------------------------------------------------------------------------------------- |
-| `-addr`  | `127.0.0.1:8080` | Address the proxy listens on.                                                                                  |
-| `-v`     | off              | Print the full headers of every HTTP request and response, before and after hop-by-hop headers are removed.    |
-| `-auth`  | off              | Require every client to send `user:password` with Basic authentication. See [Authentication](#authentication). |
-| `-allow` | off              | Only accept clients from these comma-separated CIDRs or IPs. See [Client allowlist](#client-allowlist).        |
-| `-open`  | off              | Start without `-auth` or `-allow` on a non-loopback address. See [Running open](#running-open).                |
+| Flag             | Default          | Description                                                                                                                  |
+| ---------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `-addr`          | `127.0.0.1:8080` | Address the proxy listens on.                                                                                                |
+| `-v`             | off              | Print the full headers of every HTTP request and response, before and after hop-by-hop headers are removed.                  |
+| `-auth`          | off              | Require every client to send `user:password` with Basic authentication. See [Authentication](#authentication).               |
+| `-allow`         | off              | Only accept clients from these comma-separated CIDRs or IPs. See [Client allowlist](#client-allowlist).                      |
+| `-open`          | off              | Start without `-auth` or `-allow` on a non-loopback address. See [Running open](#running-open).                              |
+| `-connect-ports` | `443`            | Ports a `CONNECT` tunnel may reach, comma-separated. See [Destination policy](#destination-policy).                          |
+| `-allow-private` | off              | Let the proxy connect to loopback, private, link-local and its own addresses. See [Destination policy](#destination-policy). |
 
 > [!WARNING]
 > The proxy listens on `127.0.0.1` by default, so nobody else on your
 > network can use it. On any other address it refuses to start unless
-> `-auth` or `-allow` is set (see [Running open](#running-open)). Even then,
-> a client that gets in can reach anything the host can reach, including
-> private addresses. A destination policy is planned in
-> [Phase 1 of the roadmap](ROADMAP.md#phase-1-safe-to-expose).
+> `-auth` or `-allow` is set (see [Running open](#running-open)). A client
+> that gets in can reach only public addresses, and through `CONNECT` only
+> port 443 (see [Destination policy](#destination-policy)).
 
 **Using it from a browser:** set the HTTP and HTTPS proxy to
 `127.0.0.1:8080`. On Windows that's _Settings → Network & internet → Proxy →
@@ -166,30 +168,94 @@ warning: open proxy on 0.0.0.0:8080: anyone who can reach it can use it
 
 It's a deliberate escape hatch for a network you fully control, not a
 supported mode: anyone who can reach the port can use the proxy, and
-through it reach whatever the host can reach. With `-auth` or `-allow`, or
-on loopback, `-open` changes nothing.
+through it reach any public address from the host's IP (and everything
+else too with `-allow-private`). With `-auth` or `-allow`, or on loopback,
+`-open` changes nothing.
 
 If goproxy runs as a service on another address, as on the server below, its
 command line needs `-auth` or `-allow` (or `-open`) from this version on, or
 the service won't start. An `-addr` that doesn't resolve stops goproxy with
 `invalid -addr: …`.
 
+## Destination policy
+
+goproxy connects only to public addresses, and a `CONNECT` tunnel reaches
+only port 443. That keeps a client that gets past `-auth` or `-allow` from
+using the proxy to reach the network it runs on: services on loopback or
+the LAN, or a cloud server's metadata service at `169.254.169.254`, which
+can hand out the server's credentials.
+
+```sh
+curl -x http://127.0.0.1:8080 http://127.0.0.1:3000/     # 403 destination not allowed
+curl -x http://127.0.0.1:8080 http://169.254.169.254/    # 403 destination not allowed
+curl -x http://127.0.0.1:8080 -p http://example.com:25/  # CONNECT gets 403
+```
+
+**Ports.** `-connect-ports 443,8443` sets the ports a `CONNECT` may reach.
+Any other port gets `403 CONNECT to port 25 not allowed` before anything is
+dialed, so the tunnel can't carry spam to a mail server or reach other
+non-HTTPS services. A port given as a name (`host:https`) is refused rather
+than looked up. Plain HTTP forwarding isn't limited by port. An invalid or
+empty entry stops the proxy at startup with `invalid -connect-ports: …`.
+
+**Addresses.** Unless `-allow-private` is given, forwarding and `CONNECT`
+refuse these destinations, including their IPv4-mapped IPv6 forms
+(`::ffff:a.b.c.d`):
+
+| Addresses                                                   | What they are                                                            |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `127.0.0.0/8`, `::1`                                        | Loopback                                                                 |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` | Private networks                                                         |
+| `169.254.0.0/16`, `fe80::/10`                               | Link-local, home of the cloud metadata service                           |
+| `100.64.0.0/10`                                             | Carrier-grade NAT; Alibaba Cloud's metadata service is `100.100.100.200` |
+| `0.0.0.0/8`, `::`                                           | Unspecified                                                              |
+| `224.0.0.0/4`, `ff00::/8`, `255.255.255.255`                | Multicast and broadcast                                                  |
+| The host's own interface addresses                          | Even public ones (see below)                                             |
+
+The last row matters on a server whose public IP is on its network
+interface. A connection from the host to its own public IP never leaves the
+machine, so the provider's firewall doesn't apply, and services closed to
+the outside (a database, an admin panel) would answer. It also stops the
+proxy from connecting to itself.
+
+The check looks at the resolved IP, not the host name, and it runs on the
+dialer's `Control` hook, right before the socket connects. A name that
+resolves to a private address (`localhost`, or a public DNS name that
+points at `127.0.0.1`) gets `403` too, a DNS answer that changes between a
+check and the dial (DNS rebinding) can't slip through, and a refused
+address never sees a connection. The client gets the fixed body
+`destination not allowed`, so it can't learn which IP a name resolved to.
+The log line keeps the full reason.
+
+`-allow-private` turns the address check off, for example to reach a router
+or a local development server through the proxy. The port check still
+applies.
+
+> [!NOTE]
+> The policy is on by default, on every listen address. A browser that
+> sends everything through goproxy can't reach `localhost` or LAN devices
+> through it without `-allow-private`, although browsers usually skip the
+> proxy for `localhost` anyway. If goproxy runs as a service whose clients
+> need private addresses, add `-allow-private` to its command line.
+
 ## Reading the log
 
 The proxy prints one line per event: the time, the method, the target, and
 then the result.
 
-| Log text                                            | Meaning                                                                  |
-| --------------------------------------------------- | ------------------------------------------------------------------------ |
-| `goproxy listening on …`                            | The proxy started and is listening on that address                       |
-| `GET http://example.com/  200  141ms`               | Forwarded request: status code and total time                            |
-| `CONNECT example.com:443  tunnel open`              | Tunnel opened                                                            |
-| `CONNECT example.com:443  closed  1KB↑ 6KB↓  196ms` | Tunnel closed: bytes client → target (↑), target → client (↓), duration  |
-| `GET http://nothere.invalid/  502  dial tcp: …`     | The proxy answered with an error itself (400, 502 or 504) and the reason |
-| `GET http://example.com/  407  missing credentials` | Rejected by `-auth`: no `Proxy-Authorization` header                     |
-| `GET http://example.com/  407  invalid credentials` | Rejected by `-auth`: the header is there but isn't valid                 |
-| `ERROR connection from … refused: not in -allow`    | Closed by `-allow`: the client's address isn't in the list               |
-| `ERROR …`                                           | An error not tied to one request, such as a malformed request            |
+| Log text                                                                             | Meaning                                                                  |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `goproxy listening on …`                                                             | The proxy started and is listening on that address                       |
+| `GET http://example.com/  200  141ms`                                                | Forwarded request: status code and total time                            |
+| `CONNECT example.com:443  tunnel open`                                               | Tunnel opened                                                            |
+| `CONNECT example.com:443  closed  1KB↑ 6KB↓  196ms`                                  | Tunnel closed: bytes client → target (↑), target → client (↓), duration  |
+| `GET http://nothere.invalid/  502  dial tcp: …`                                      | The proxy answered with an error itself (400, 502 or 504) and the reason |
+| `GET http://example.com/  407  missing credentials`                                  | Rejected by `-auth`: no `Proxy-Authorization` header                     |
+| `GET http://example.com/  407  invalid credentials`                                  | Rejected by `-auth`: the header is there but isn't valid                 |
+| `ERROR connection from … refused: not in -allow`                                     | Closed by `-allow`: the client's address isn't in the list               |
+| `CONNECT mail.example.com:25  403  CONNECT to port 25 not allowed`                   | Refused by `-connect-ports`                                              |
+| `GET http://localhost:3000/  403  dial tcp 127.0.0.1:3000: … 127.0.0.1 is forbidden` | Refused by the destination policy: the resolved IP isn't public          |
+| `ERROR …`                                                                            | An error not tied to one request, such as a malformed request            |
 
 With `-v`, each forwarded request also prints four header blocks:
 
@@ -251,6 +317,8 @@ seconds to send the next one before the proxy closes the connection. With
 | Situation                                                                        | Response              |
 | -------------------------------------------------------------------------------- | --------------------- |
 | Malformed request, non-absolute URL, non-`http` scheme, `CONNECT` without a port | `400 Bad Request`     |
+| `CONNECT` to a port outside `-connect-ports`                                     | `403 Forbidden`       |
+| The target resolves to a non-public address or one of the host's own             | `403 Forbidden`       |
 | Target unreachable (DNS failure, connection refused, no route)                   | `502 Bad Gateway`     |
 | Dialing the target took longer than 10 seconds                                   | `504 Gateway Timeout` |
 
@@ -436,20 +504,30 @@ server for `CONNECT`), so they don't need internet access. They cover:
   (`127.0.0.0/8`, `::1`, the IPv4-mapped form) and which count as exposed
   (`0.0.0.0`, `::`, an empty host, LAN and private addresses), and `-auth`
   or `-allow` lifting the refusal.
+- **Destination policy:** parsing the `-connect-ports` value; ports in and
+  out of the list, a port written as `0443` or as a name; `CONNECT` to a
+  port outside the list refused with `403` before dialing, while plain HTTP
+  ignores the list; every refused address range, their IPv4-mapped forms
+  and the public addresses just outside them; matching the host's own
+  addresses exactly, not by network; `403` for loopback by IP and by the
+  name `localhost`, for forwarding and `CONNECT`, with a body that never
+  shows the resolved IP and a target that never sees a connection; and
+  `-allow-private` lifting the check.
 
 ## Project layout
 
-| File         | Responsibility                                                              |
-| ------------ | --------------------------------------------------------------------------- |
-| `main.go`    | Flags, the open-proxy check, listener, `Ctrl+C` / `SIGTERM` shutdown        |
-| `proxy.go`   | `Proxy` type, timeouts, dialing the target, mapping dial errors to 502/504  |
-| `conn.go`    | Accept loop, per-connection request loop, reading requests, error responses |
-| `auth.go`    | `-auth` parsing, checking `Proxy-Authorization`, the `407` response         |
-| `allow.go`   | `-allow` parsing and checking client addresses against it                   |
-| `forward.go` | Hop-by-hop header removal and plain HTTP forwarding                         |
-| `tunnel.go`  | `CONNECT` tunnel and bidirectional copy                                     |
-| `logging.go` | Log line format                                                             |
-| `*_test.go`  | Tests for each file, plus shared helpers in `helpers_test.go`               |
+| File         | Responsibility                                                                 |
+| ------------ | ------------------------------------------------------------------------------ |
+| `main.go`    | Flags, the open-proxy check, listener, `Ctrl+C` / `SIGTERM` shutdown           |
+| `proxy.go`   | `Proxy` type, timeouts, dialing the target, mapping dial errors to 403/502/504 |
+| `conn.go`    | Accept loop, per-connection request loop, reading requests, error responses    |
+| `auth.go`    | `-auth` parsing, checking `Proxy-Authorization`, the `407` response            |
+| `allow.go`   | `-allow` parsing and checking client addresses against it                      |
+| `policy.go`  | Destination policy: `-connect-ports` and the check on each dialed IP           |
+| `forward.go` | Hop-by-hop header removal and plain HTTP forwarding                            |
+| `tunnel.go`  | `CONNECT` tunnel and bidirectional copy                                        |
+| `logging.go` | Log line format                                                                |
+| `*_test.go`  | Tests for each file, plus shared helpers in `helpers_test.go`                  |
 
 Reading HTTP requests goes through a single function (`readRequest`), so it
 can later be replaced by a hand-written parser without touching the rest.
@@ -460,9 +538,8 @@ Not supported yet, with the roadmap phase that plans it:
 
 - **Inspecting HTTPS content.** Tunnels are opaque. Reading HTTPS needs a
   local certificate authority and per-host certificates (MITM). _Phase 4._
-- A users file for authentication, a destination policy for `CONNECT`, and
-  limits on header size, upstream response time and concurrent connections.
-  _Phase 1._
+- A users file for authentication, and limits on header size, upstream
+  response time and concurrent connections. _Phase 1._
 - A configuration file, configurable timeouts, structured logs and graceful
   shutdown. _Phase 2._
 - Reusing connections to target servers, the `Via` header and WebSocket over
