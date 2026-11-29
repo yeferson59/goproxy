@@ -58,7 +58,7 @@ by a phase below.
 | No size limit on the request line or headers. `http.ReadRequest` reads them without a cap, and the 60 s idle deadline limits time, not bytes. | `conn.go:91` | 1 |
 | No deadline on the upstream connection after dialing. A target that accepts the connection and never answers leaves the goroutine and the client waiting forever. Writes to a client that stops reading have no deadline either. | `forward.go:103` | 1 |
 | No limit on concurrent connections. | `conn.go:33` | 1 |
-| No authentication. `CONNECT` and forwarding accept any port and any destination, including loopback, private ranges and `169.254.169.254` (cloud metadata). That's fine on `127.0.0.1`, but risky on `0.0.0.0`, as in the iPhone and server runs. | `forward.go`, `tunnel.go` | 1 |
+| Authentication is off unless `-auth` is given. `CONNECT` and forwarding accept any port and any destination, including loopback, private ranges and `169.254.169.254` (cloud metadata). That's fine on `127.0.0.1`, but risky on `0.0.0.0`, as in the iPhone and server runs. | `forward.go`, `tunnel.go` | 1 |
 | Log lines don't say which client made a request. `-v` header blocks from concurrent requests can interleave, because each `Headers` call takes the lock on its own. | `logging.go:61` | 2 |
 | Shutdown only closes the listener. Open tunnels are cut when the process exits, including on `systemctl restart`. | `main.go` | 2 |
 | Timeouts are hard-coded. | `proxy.go:28` | 2 |
@@ -102,7 +102,7 @@ With no authentication, anyone who can reach the port can use the proxy, and
 through it they can reach whatever the host can reach. This phase makes it safe
 to run on a LAN or a server.
 
-- [ ] **Proxy authentication.** Add `-auth user:password`, and later a users
+- [x] **Proxy authentication.** Add `-auth user:password`, and later a users
   file. A request without a valid `Proxy-Authorization: Basic …` gets
   `407 Proxy Authentication Required` with
   `Proxy-Authenticate: Basic realm="goproxy"`. Compare credentials with

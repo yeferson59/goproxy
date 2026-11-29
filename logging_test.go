@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -84,5 +85,31 @@ func TestLoggerHeaders(t *testing.T) {
 		"    X-Multi: b\n"
 	if got := buf.String(); got != want {
 		t.Errorf("\ngot  %q\nwant %q", got, want)
+	}
+}
+
+func TestLoggerHeadersRedactsProxyAuthorization(t *testing.T) {
+	// dXNlcjpwYXNz is "user:pass" in base64: printing it prints the password.
+	cases := []struct{ name, value, want string }{
+		{"with scheme", "Basic dXNlcjpwYXNz", "    Proxy-Authorization: Basic [redacted]\n"},
+		{"no scheme", "dXNlcjpwYXNz", "    Proxy-Authorization: [redacted]\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l, buf := newTestLogger()
+			l.Headers("request from client", http.Header{
+				"Accept":              {"*/*"},
+				"Proxy-Authorization": {c.value},
+			})
+			want := "    --- request from client ---\n" +
+				"    Accept: */*\n" +
+				c.want
+			if got := buf.String(); got != want {
+				t.Errorf("\ngot  %q\nwant %q", got, want)
+			}
+			if strings.Contains(buf.String(), "dXNlcjpwYXNz") {
+				t.Errorf("the dump leaks the credentials: %q", buf.String())
+			}
+		})
 	}
 }

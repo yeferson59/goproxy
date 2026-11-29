@@ -48,6 +48,10 @@ func (p *Proxy) Serve(ln net.Listener) error {
 //
 // A client that hangs up or stays idle is closed without logging: browsers
 // open spare connections and drop them. Any other read error gets a 400.
+//
+// Authentication is checked on every request, before choosing between
+// forward and tunnel, so neither path can skip it and credentials on one
+// request don't carry over to the next.
 func (p *Proxy) handleConn(client net.Conn) {
 	buf := bufio.NewReader(client)
 
@@ -74,7 +78,23 @@ func (p *Proxy) handleConn(client net.Conn) {
 
 		client.SetReadDeadline(time.Time{})
 
-		if req.Method != http.MethodConnect {
+		target := req.Host
+
+		isNotConnect := req.Method != http.MethodConnect
+
+		if isNotConnect {
+			target = req.URL.String()
+		}
+
+		if err := p.checkAuth(req); err != nil {
+			writeAuthRequired(client)
+
+			p.Log.HTTPError(req.Method, target, http.StatusProxyAuthRequired, err)
+
+			return
+		}
+
+		if isNotConnect {
 			if !p.forward(client, req) {
 				return
 			}

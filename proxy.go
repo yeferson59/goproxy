@@ -13,6 +13,10 @@ type Proxy struct {
 	Log *Logger
 	// Verbose turns on the header dump at each hop (-v).
 	Verbose bool
+	// Auth holds the "user:password" every client must send in
+	// Proxy-Authorization (-auth). Empty means authentication is off, which
+	// is only safe while the proxy listens on 127.0.0.1.
+	Auth string
 	// DialTimeout limits how long dialing the target may take.
 	DialTimeout time.Duration
 	// IdleTimeout closes the connection to a client that doesn't send a new

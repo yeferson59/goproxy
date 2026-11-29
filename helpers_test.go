@@ -60,6 +60,15 @@ func startProxy(t *testing.T, configure func(*Proxy)) (addr string, logs *syncBu
 // example, the one that trusts an httptest.NewTLSServer certificate).
 func proxyClient(t *testing.T, proxyAddr string, base *http.Transport) *http.Client {
 	t.Helper()
+	return proxyClientAuth(t, proxyAddr, nil, base)
+}
+
+// proxyClientAuth is proxyClient with credentials in the proxy URL, which is
+// how a real client is told to authenticate: Go's Transport turns them into
+// Proxy-Authorization on every proxied request and on CONNECT. A nil user
+// sends none.
+func proxyClientAuth(t *testing.T, proxyAddr string, user *url.Userinfo, base *http.Transport) *http.Client {
+	t.Helper()
 	var tr *http.Transport
 	if base != nil {
 		tr = base.Clone()
@@ -70,6 +79,7 @@ func proxyClient(t *testing.T, proxyAddr string, base *http.Transport) *http.Cli
 	if err != nil {
 		t.Fatal(err)
 	}
+	proxyURL.User = user
 	tr.Proxy = http.ProxyURL(proxyURL)
 	t.Cleanup(tr.CloseIdleConnections)
 	return &http.Client{Transport: tr, Timeout: 5 * time.Second}
