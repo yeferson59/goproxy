@@ -15,6 +15,7 @@ import (
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "address the proxy listens on")
 	verbose := flag.Bool("v", false, "print the headers of every request and response")
+	open := flag.Bool("open", false, "run without -auth or -allow on a non-loopback address (an open proxy)")
 	authFlag := flag.String("auth", "", "require clients to authenticate as user:password (Basic)")
 	allowFlag := flag.String("allow", "", "only accept clients from these comma-separated CIDRs or IPs")
 	flag.Parse()
@@ -27,6 +28,7 @@ func main() {
 		auth, err = parseAuthFlag(*authFlag)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "invalid -auth:", err)
+
 			os.Exit(1)
 		}
 	}
@@ -37,15 +39,36 @@ func main() {
 		allow, err = parseAllowFlag(*allowFlag)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "invalid -allow:", err)
+
 			os.Exit(1)
 		}
 	}
 
-	// Only 127.0.0.1 by default: listening on every interface would leave an
-	// open proxy for anyone on the network.
-	ln, err := net.Listen("tcp", *addr)
+	// -addr is resolved once, and both the open-proxy check and the listener
+	// use that address, so what gets checked is what gets bound. The check
+	// runs before listening, so a refusal never opens the port. With -open
+	// the proxy still starts open, but says so on every start.
+	tcpAddr, err := net.ResolveTCPAddr("tcp", *addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid -addr:", err)
+
+		os.Exit(1)
+	}
+
+	if runsOpen(tcpAddr, auth, allow) {
+		if !*open {
+			fmt.Fprintf(os.Stderr, "refusing to run an open proxy on %s: add -auth or -allow, or pass -open\n", tcpAddr)
+
+			os.Exit(1)
+		}
+
+		fmt.Fprintf(os.Stderr, "warning: open proxy on %s: anyone who can reach it can use it\n", tcpAddr)
+	}
+
+	ln, err := net.ListenTCP("tcp", tcpAddr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cannot listen:", err)
+
 		os.Exit(1)
 	}
 
@@ -67,6 +90,20 @@ func main() {
 	fmt.Println("goproxy listening on", ln.Addr())
 	if err := p.Serve(ln); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
+
 		os.Exit(1)
 	}
+}
+
+// runsOpen reports whether listening on addr with these -auth and -allow
+// values would accept clients from other machines with nothing to stop
+// them. A missing or unspecified IP (":8080", "0.0.0.0") means every
+// interface, so it counts as exposed; only loopback keeps other machines
+// out on its own.
+func runsOpen(addr *net.TCPAddr, auth string, allow []*net.IPNet) bool {
+	if auth != "" || len(allow) > 0 || addr.IP.IsLoopback() {
+		return false
+	}
+
+	return true
 }
