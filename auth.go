@@ -5,6 +5,8 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -73,6 +75,20 @@ func (p *Proxy) checkAuth(req *http.Request) error {
 
 	if isShaValid == 0 {
 		return errBadCredentials
+	}
+
+	return nil
+}
+
+// writeAuthRequired writes a 407 asking the client for Basic credentials in
+// the "goproxy" realm. It lives apart from writeError because only this
+// answer carries Proxy-Authenticate, and writeError keeps its signature for
+// its other callers. Like any error answer it says Connection: close, since
+// an unread request body may still be in the buffer.
+func writeAuthRequired(w io.Writer) error {
+	msg := "proxy authentication required"
+	if _, err := fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nProxy-Authenticate: Basic realm=\"goproxy\"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", http.StatusProxyAuthRequired, http.StatusText(http.StatusProxyAuthRequired), len(msg), msg); err != nil {
+		return err
 	}
 
 	return nil

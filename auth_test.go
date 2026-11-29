@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -81,5 +84,39 @@ func TestCheckAuth(t *testing.T) {
 				t.Errorf("checkAuth with %q = %v, want %v", c.header, got, c.want)
 			}
 		})
+	}
+}
+
+func TestWriteAuthRequired(t *testing.T) {
+	const body = "proxy authentication required"
+	var buf bytes.Buffer
+	if err := writeAuthRequired(&buf); err != nil {
+		t.Fatalf("writeAuthRequired: %v", err)
+	}
+	if !strings.HasPrefix(buf.String(), "HTTP/1.1 407 Proxy Authentication Required\r\n") {
+		t.Fatalf("status line: %q", buf.String())
+	}
+	raw := buf.String()
+	resp, err := http.ReadResponse(bufio.NewReader(&buf), nil)
+	if err != nil {
+		t.Fatalf("http.ReadResponse can't parse the response: %v\nraw: %q", err, raw)
+	}
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Errorf("StatusCode = %d, want 407", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Proxy-Authenticate"); got != `Basic realm="goproxy"` {
+		t.Errorf("Proxy-Authenticate = %q, want %q", got, `Basic realm="goproxy"`)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if resp.ContentLength != int64(len(body)) {
+		t.Errorf("ContentLength = %d, want %d", resp.ContentLength, len(body))
+	}
+	if !resp.Close {
+		t.Errorf("missing Connection: close")
+	}
+	if got := readBody(t, resp.Body); got != body {
+		t.Errorf("body = %q, want %q", got, body)
 	}
 }
