@@ -140,3 +140,93 @@ func TestForwardIgnoresConnectPorts(t *testing.T) {
 		t.Errorf("got %d %q, want 200 %q", resp.StatusCode, body, "home")
 	}
 }
+
+// --- Destination addresses ---
+
+func TestForbiddenIP(t *testing.T) {
+	forbidden := []string{
+		// Unspecified, and the rest of 0.0.0.0/8 ("this network").
+		"0.0.0.0", "0.1.2.3", "::",
+		// Loopback.
+		"127.0.0.1", "127.255.255.254", "::1",
+		// Private: RFC 1918 and IPv6 unique local (fc00::/7). fd00:ec2::254
+		// is AWS's IPv6 metadata service.
+		"10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.40.5",
+		"fc00::1", "fd00:ec2::254",
+		// Link-local, including the cloud metadata service.
+		"169.254.169.254", "169.254.0.1", "fe80::1",
+		// Multicast.
+		"224.0.0.1", "239.255.255.250", "ff02::1",
+		// Carrier-grade NAT (100.64.0.0/10). Alibaba Cloud's metadata
+		// service is 100.100.100.200.
+		"100.64.0.1", "100.100.100.200", "100.127.255.255",
+		// Broadcast.
+		"255.255.255.255",
+		// IPv4-mapped IPv6 forms count as their IPv4 address: a dual-stack
+		// socket connects to them just the same.
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+		"::ffff:100.100.100.200",
+	}
+	for _, s := range forbidden {
+		if !forbiddenIP(net.ParseIP(s)) {
+			t.Errorf("forbiddenIP(%s) = false, want true", s)
+		}
+	}
+
+	public := []string{
+		"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "2001:4860:4860::8888",
+		"::ffff:8.8.8.8",
+		// Just outside 172.16.0.0/12 and 100.64.0.0/10.
+		"172.15.255.255", "172.32.0.0", "100.63.255.255", "100.128.0.0",
+		// Documentation ranges aren't on the list; the tests use them to
+		// stand for public addresses.
+		"192.0.2.1", "203.0.113.10", "2001:db8::1",
+	}
+	for _, s := range public {
+		if forbiddenIP(net.ParseIP(s)) {
+			t.Errorf("forbiddenIP(%s) = true, want false", s)
+		}
+	}
+
+	// An address that didn't parse is refused: the check fails closed.
+	if !forbiddenIP(nil) {
+		t.Errorf("forbiddenIP(nil) = false, want true")
+	}
+}
+
+func TestIsLocalAddr(t *testing.T) {
+	// What net.InterfaceAddrs returns on a server with a public /24 on its
+	// interface. IPv4 interface addresses come in the 4-byte form, while
+	// net.ParseIP gives the 16-byte form, so the comparison has to treat
+	// both as the same address.
+	addrs := []net.Addr{
+		&net.IPNet{IP: net.ParseIP("127.0.0.1").To4(), Mask: net.CIDRMask(8, 32)},
+		&net.IPNet{IP: net.ParseIP("203.0.113.10").To4(), Mask: net.CIDRMask(24, 32)},
+		&net.IPNet{IP: net.ParseIP("2001:db8::10"), Mask: net.CIDRMask(64, 128)},
+		&net.IPAddr{IP: net.ParseIP("198.51.100.7")},
+	}
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"203.0.113.10", true},
+		{"::ffff:203.0.113.10", true},
+		// A neighbor in the same /24 is another machine, not this host.
+		{"203.0.113.11", false},
+		{"127.0.0.1", true},
+		{"127.0.0.2", false},
+		{"2001:db8::10", true},
+		{"2001:db8::11", false},
+		{"198.51.100.7", true},
+		{"8.8.8.8", false},
+	}
+	for _, c := range cases {
+		if got := isLocalAddr(net.ParseIP(c.ip), addrs); got != c.want {
+			t.Errorf("isLocalAddr(%s) = %v, want %v", c.ip, got, c.want)
+		}
+	}
+
+	if isLocalAddr(net.ParseIP("127.0.0.1"), nil) {
+		t.Errorf("isLocalAddr with no interface addresses = true, want false")
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,4 +54,67 @@ func (p *Proxy) connectPortAllowed(port string) bool {
 	}
 
 	return true
+}
+
+// forbiddenIP reports whether ip is an address the proxy must not connect
+// to unless -allow-private is given: anything that isn't the public
+// internet. That covers unspecified and the rest of 0.0.0.0/8, loopback,
+// private (RFC 1918 and fc00::/7), link-local unicast (169.254.0.0/16, home
+// of the cloud metadata service, and fe80::/10), multicast, carrier-grade
+// NAT (100.64.0.0/10, where Alibaba Cloud keeps its metadata service) and
+// the IPv4 broadcast address.
+//
+// IPv4-mapped IPv6 forms (::ffff:a.b.c.d) count as their IPv4 address,
+// because a dual-stack socket connects to them just the same. A nil ip, an
+// address that didn't parse, is forbidden, so the check fails closed.
+func forbiddenIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+		return true
+	}
+
+	_, ipNet, _ := net.ParseCIDR("0.0.0.0/8")
+	if ipNet.Contains(ip) {
+		return true
+	}
+
+	_, ipNet, _ = net.ParseCIDR("100.64.0.0/10")
+	if ipNet.Contains(ip) {
+		return true
+	}
+
+	_, ipNet, _ = net.ParseCIDR("255.255.255.255/32")
+	if ipNet.Contains(ip) {
+		return true
+	}
+
+	return false
+}
+
+// isLocalAddr reports whether ip is one of this host's own addresses, as
+// listed in addrs (what net.InterfaceAddrs returns). A connection to one of
+// them never leaves the host, so the provider's firewall doesn't apply and
+// services closed to the outside answer; that holds even for a public IP
+// on the interface, which forbiddenIP lets through.
+//
+// The match is exact, not by network: a public /24 on the interface holds
+// other machines too, and those stay reachable.
+func isLocalAddr(ip net.IP, addrs []net.Addr) bool {
+	for _, addr := range addrs {
+		switch v := addr.(type) {
+		case *net.IPNet:
+			if v.IP.Equal(ip) {
+				return true
+			}
+		case *net.IPAddr:
+			if v.IP.Equal(ip) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
