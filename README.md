@@ -127,6 +127,17 @@ clients still match IPv4 networks.
 An entry that isn't a valid CIDR or IP, or an empty one left by a stray
 comma, stops the proxy at startup with `invalid -allow: …`.
 
+> [!NOTE]
+> `-allow` checks the address the TCP connection comes from, so anything in
+> between that opens its own connection to goproxy hides the real client.
+> In the WSL2 setup from the [iPhone run](#manual-testing), the
+> `netsh interface portproxy` rule does that: the connection reaches WSL
+> from Windows, not from the phone, so `-allow 192.168.40.0/24` doesn't
+> match it. The `refused` line in the log shows the address goproxy sees.
+> Allowing that address lets in every client Windows relays, so in that
+> setup the scope of the Windows Firewall rule is what limits who gets in.
+> Use `-auth` as well.
+
 ## Reading the log
 
 The proxy prints one line per event: the time, the method, the target, and
