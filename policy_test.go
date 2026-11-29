@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // --- CONNECT ports ---
@@ -228,5 +230,179 @@ func TestIsLocalAddr(t *testing.T) {
 
 	if isLocalAddr(net.ParseIP("127.0.0.1"), nil) {
 		t.Errorf("isLocalAddr with no interface addresses = true, want false")
+	}
+}
+
+func TestCheckDestination(t *testing.T) {
+	p := &Proxy{}
+	refused := []string{
+		"127.0.0.1:80",
+		"[::1]:80",
+		"10.0.0.1:443",
+		"169.254.169.254:80",
+		"[::ffff:169.254.169.254]:80",
+		// net.ParseIP doesn't take a zone, so a scoped address fails closed.
+		"[fe80::1%eth0]:80",
+		"not-an-address",
+	}
+	for _, addr := range refused {
+		if err := p.checkDestination(addr); !errors.Is(err, errForbiddenDestination) {
+			t.Errorf("checkDestination(%q) = %v, want errForbiddenDestination", addr, err)
+		}
+	}
+
+	// The error goes to the log, so it says which IP was refused.
+	if err := p.checkDestination("10.0.0.1:443"); err == nil || !strings.Contains(err.Error(), "10.0.0.1") {
+		t.Errorf("checkDestination error = %v, want it to mention 10.0.0.1", err)
+	}
+
+	// Documentation addresses stand for public ones: no interface has them.
+	for _, addr := range []string{"192.0.2.1:80", "[2001:db8::1]:443"} {
+		if err := p.checkDestination(addr); err != nil {
+			t.Errorf("checkDestination(%q) = %v, want nil", addr, err)
+		}
+	}
+
+	p.AllowPrivate = true
+	for _, addr := range append(refused, "192.0.2.1:80") {
+		if err := p.checkDestination(addr); err != nil {
+			t.Errorf("with AllowPrivate: checkDestination(%q) = %v, want nil", addr, err)
+		}
+	}
+}
+
+// watchAccepts listens on 127.0.0.1 and returns its address and a function
+// that reports how many connections others opened to it. The policy has to
+// refuse before connect(): a check after the dial would already have
+// reached the service. To make the count exact, the function connects once
+// more itself and waits for that connection; accepts come in order, so by
+// then any earlier connection has been seen.
+func watchAccepts(t *testing.T) (addr string, conns func() int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	from := make(chan string, 16)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			from <- conn.RemoteAddr().String()
+			conn.Close()
+		}
+	}()
+	return ln.Addr().String(), func() int {
+		t.Helper()
+		marker, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer marker.Close()
+		n := 0
+		timeout := time.After(2 * time.Second)
+		for {
+			select {
+			case f := <-from:
+				if f == marker.LocalAddr().String() {
+					return n
+				}
+				n++
+			case <-timeout:
+				t.Fatal("the marker connection never arrived")
+			}
+		}
+	}
+}
+
+func TestDialRefusesPrivate(t *testing.T) {
+	target, conns := watchAccepts(t)
+	p := NewProxy(NewLogger(io.Discard))
+
+	up, err := p.dial(target)
+	if err == nil {
+		up.Close()
+	}
+	if !errors.Is(err, errForbiddenDestination) {
+		t.Errorf("dial(%s) error = %v, want errForbiddenDestination", target, err)
+	}
+	if n := conns(); n != 0 {
+		t.Errorf("target saw %d connection(s), want 0", n)
+	}
+}
+
+// expect403Destination reads the proxy's answer to a request for a refused
+// destination: 403 with a fixed body that never says which IP the host
+// resolved to, then the connection closed.
+func expect403Destination(t *testing.T, br *bufio.Reader, method string) {
+	t.Helper()
+	resp := readResponse(t, br, method)
+	body := readBody(t, resp.Body)
+	if resp.StatusCode != 403 {
+		t.Errorf("StatusCode = %d, want 403", resp.StatusCode)
+	}
+	if want := "destination not allowed"; body != want {
+		t.Errorf("body = %q, want %q", body, want)
+	}
+	expectClosed(t, br)
+}
+
+func TestDestinationForwardLoopback403(t *testing.T) {
+	target, conns := watchAccepts(t)
+	addr, logs := startProxy(t, func(p *Proxy) { p.AllowPrivate = false })
+	conn, br := rawConn(t, addr)
+
+	io.WriteString(conn, "GET http://"+target+"/ HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+	expect403Destination(t, br, "GET")
+	if n := conns(); n != 0 {
+		t.Errorf("target saw %d connection(s), want 0", n)
+	}
+	// The log keeps the full error, with the IP.
+	waitForLog(t, logs, " 403  ")
+	waitForLog(t, logs, "127.0.0.1")
+}
+
+func TestDestinationHostName403(t *testing.T) {
+	// "localhost" is a name, not an IP: only the resolved address shows it's
+	// loopback.
+	target, conns := watchAccepts(t)
+	_, port, _ := net.SplitHostPort(target)
+	byName := net.JoinHostPort("localhost", port)
+	addr, _ := startProxy(t, func(p *Proxy) { p.AllowPrivate = false })
+	conn, br := rawConn(t, addr)
+
+	io.WriteString(conn, "GET http://"+byName+"/ HTTP/1.1\r\nHost: "+byName+"\r\n\r\n")
+	expect403Destination(t, br, "GET")
+	if n := conns(); n != 0 {
+		t.Errorf("target saw %d connection(s), want 0", n)
+	}
+}
+
+func TestDestinationConnectLoopback403(t *testing.T) {
+	target, conns := watchAccepts(t)
+	addr, logs := startProxy(t, func(p *Proxy) { p.AllowPrivate = false })
+	conn, br := rawConn(t, addr)
+
+	io.WriteString(conn, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+	expect403Destination(t, br, "CONNECT")
+	if n := conns(); n != 0 {
+		t.Errorf("target saw %d connection(s), want 0", n)
+	}
+	waitForLog(t, logs, " 403  ")
+}
+
+func TestAllowPrivateReachesLoopback(t *testing.T) {
+	o := newOrigin(t)
+	addr, _ := startProxy(t, func(p *Proxy) { p.AllowPrivate = true })
+
+	resp, err := proxyClient(t, addr, nil).Get(o.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := readBody(t, resp.Body); resp.StatusCode != 200 || body != "home" {
+		t.Errorf("got %d %q, want 200 %q", resp.StatusCode, body, "home")
 	}
 }

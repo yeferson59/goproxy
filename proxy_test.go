@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -37,11 +38,17 @@ func TestNewProxyDefaults(t *testing.T) {
 	if !slices.Equal(p.ConnectPorts, []int{443}) {
 		t.Errorf("ConnectPorts = %v, want [443] (CONNECT only to HTTPS by default)", p.ConnectPorts)
 	}
+	if p.AllowPrivate {
+		t.Errorf("AllowPrivate should start as false (non-public destinations refused by default)")
+	}
 }
 
 func TestStatusForDialError(t *testing.T) {
 	timeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	dns := &net.DNSError{Err: "no such host", Name: "nothere.invalid", IsNotFound: true}
+	// What the dialer returns when Control refuses the address: the policy's
+	// error inside a *net.OpError.
+	forbidden := &net.OpError{Op: "dial", Net: "tcp", Err: fmt.Errorf("127.0.0.1 is loopback: %w", errForbiddenDestination)}
 	cases := []struct {
 		name string
 		err  error
@@ -50,6 +57,7 @@ func TestStatusForDialError(t *testing.T) {
 		{"timeout", timeout, 504},
 		{"dns", dns, 502},
 		{"connection refused", errors.New("connection refused"), 502},
+		{"forbidden destination", forbidden, 403},
 	}
 	for _, c := range cases {
 		if got := statusForDialError(c.err); got != c.want {
@@ -74,6 +82,8 @@ func TestDialDefault(t *testing.T) {
 	}
 	defer ln.Close()
 	p := NewProxy(NewLogger(io.Discard))
+	// The listener is on loopback, which the destination policy refuses.
+	p.AllowPrivate = true
 	conn, err := p.dial(ln.Addr().String())
 	if err != nil {
 		t.Fatalf("dial: %v", err)

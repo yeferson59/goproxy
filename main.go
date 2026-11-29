@@ -19,6 +19,7 @@ func main() {
 	authFlag := flag.String("auth", "", "require clients to authenticate as user:password (Basic)")
 	allowFlag := flag.String("allow", "", "only accept clients from these comma-separated CIDRs or IPs")
 	connectPortsFlag := flag.String("connect-ports", "443", "ports CONNECT may reach, comma-separated")
+	allowPrivate := flag.Bool("allow-private", false, "allow destinations on loopback, private, link-local and this host's own addresses")
 	flag.Parse()
 
 	// Checked before listening, so a bad value never leaves the port open
@@ -85,6 +86,7 @@ func main() {
 	p.Auth = auth
 	p.Allow = allow
 	p.ConnectPorts = connectPorts
+	p.AllowPrivate = *allowPrivate
 
 	// Closing the listener makes Accept fail with net.ErrClosed, which Serve
 	// treats as a normal shutdown. Connections that are still open aren't

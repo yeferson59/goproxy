@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strconv"
@@ -117,4 +118,58 @@ func isLocalAddr(ip net.IP, addrs []net.Addr) bool {
 	}
 
 	return false
+}
+
+// errForbiddenDestination marks a dial refused by the destination policy.
+// statusForDialError turns it into 403, and the client gets a fixed body,
+// so it never learns which IP a host name resolved to.
+var errForbiddenDestination = errors.New("destination not allowed")
+
+// checkDestination decides whether the proxy may connect to address, the
+// "ip:port" the dialer is about to connect a socket to. It runs as the
+// dialer's Control hook, after DNS and right before connect(), so the IP it
+// checks is the one the connection goes to: a host name that resolves to a
+// private address, or a DNS answer that changes between a check and the
+// dial, can't get past it.
+//
+// With AllowPrivate set, every address passes. Otherwise the address is
+// refused when its IP doesn't parse, is forbiddenIP, or is one of this
+// host's own interface addresses, read on every call so a changed IP is
+// seen; failing to read them refuses too. The error wraps
+// errForbiddenDestination and says which IP and why, for the log.
+func (p *Proxy) checkDestination(address string) error {
+	if p.AllowPrivate {
+		return nil
+	}
+
+	address = strings.TrimSpace(address)
+
+	if address == "" {
+		return fmt.Errorf("%w: empty address", errForbiddenDestination)
+	}
+
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errForbiddenDestination, err)
+	}
+
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("%w: %s is not an IP address", errForbiddenDestination, host)
+	}
+
+	if forbiddenIP(ip) {
+		return fmt.Errorf("%w: %s is forbidden", errForbiddenDestination, ip)
+	}
+
+	netAddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return fmt.Errorf("%w: reading local addresses: %v", errForbiddenDestination, err)
+	}
+
+	if isLocalAddr(ip, netAddrs) {
+		return fmt.Errorf("%w: %s is a local address", errForbiddenDestination, ip)
+	}
+
+	return nil
 }
