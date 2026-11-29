@@ -39,24 +39,26 @@ Press `Ctrl+C` to stop the proxy.
 ## Usage
 
 ```sh
-go run . [-addr host:port] [-v] [-auth user:password]
+go run . [-addr host:port] [-v] [-auth user:password] [-allow list]
 # or build a binary (it is git-ignored)
 go build -o goproxy . && ./goproxy -v
 ```
 
-| Flag    | Default          | Description                                                                                                    |
-| ------- | ---------------- | -------------------------------------------------------------------------------------------------------------- |
-| `-addr` | `127.0.0.1:8080` | Address the proxy listens on.                                                                                  |
-| `-v`    | off              | Print the full headers of every HTTP request and response, before and after hop-by-hop headers are removed.    |
-| `-auth` | off              | Require every client to send `user:password` with Basic authentication. See [Authentication](#authentication). |
+| Flag     | Default          | Description                                                                                                    |
+| -------- | ---------------- | -------------------------------------------------------------------------------------------------------------- |
+| `-addr`  | `127.0.0.1:8080` | Address the proxy listens on.                                                                                  |
+| `-v`     | off              | Print the full headers of every HTTP request and response, before and after hop-by-hop headers are removed.    |
+| `-auth`  | off              | Require every client to send `user:password` with Basic authentication. See [Authentication](#authentication). |
+| `-allow` | off              | Only accept clients from these comma-separated CIDRs or IPs. See [Client allowlist](#client-allowlist).        |
 
 > [!WARNING]
-> Authentication is off unless you pass `-auth`. The proxy listens on
-> `127.0.0.1` by default so it can't be used as an open proxy by anyone on
-> your network. Don't bind it to `0.0.0.0` without `-auth`. Even with it, an
-> authenticated client can reach anything the host can reach, including
-> private addresses. A client allowlist and a destination policy are planned
-> in [Phase 1 of the roadmap](ROADMAP.md#phase-1-safe-to-expose).
+> Authentication and the client allowlist are off unless you pass `-auth` or
+> `-allow`. The proxy listens on `127.0.0.1` by default so it can't be used
+> as an open proxy by anyone on your network. Don't bind it to `0.0.0.0`
+> without `-auth` or `-allow`. Even with them, a client that gets in can
+> reach anything the host can reach, including private addresses. A
+> destination policy is planned in
+> [Phase 1 of the roadmap](ROADMAP.md#phase-1-safe-to-expose).
 
 **Using it from a browser:** set the HTTP and HTTPS proxy to
 `127.0.0.1:8080`. On Windows that's _Settings → Network & internet → Proxy →
@@ -98,6 +100,33 @@ credentials are never written to the log.
 > systemd unit when goproxy runs as a service. A users file, planned for
 > later, will fix that.
 
+## Client allowlist
+
+With `-allow`, only clients connecting from the listed networks can use the
+proxy. The value is a comma-separated list of CIDRs or bare IPs, and a bare
+IP counts as a single address (`/32` for IPv4, `/128` for IPv6).
+
+```sh
+go run . -addr 0.0.0.0:8080 -allow 192.168.40.0/24,127.0.0.1
+```
+
+A connection from any other address is closed as soon as it's accepted,
+before anything is read and without a response, so the port doesn't reveal
+that there's a proxy on it. curl reports an error such as
+`Connection reset by peer`, and the log shows a `refused: not in -allow`
+line with the client's address.
+
+`-allow` and `-auth` combine: a client must connect from a listed network
+and then send valid credentials on every request.
+
+Loopback isn't implied. A client that reaches the proxy as `localhost` may
+connect over IPv6 from `::1`, which `127.0.0.1` doesn't cover, so list both
+(`-allow 127.0.0.1,::1`) if your clients use `localhost`. On `0.0.0.0`, IPv4
+clients still match IPv4 networks.
+
+An entry that isn't a valid CIDR or IP, or an empty one left by a stray
+comma, stops the proxy at startup with `invalid -allow: …`.
+
 ## Reading the log
 
 The proxy prints one line per event: the time, the method, the target, and
@@ -112,6 +141,7 @@ then the result.
 | `GET http://nothere.invalid/  502  dial tcp: …`     | The proxy answered with an error itself (400, 502 or 504) and the reason |
 | `GET http://example.com/  407  missing credentials` | Rejected by `-auth`: no `Proxy-Authorization` header                     |
 | `GET http://example.com/  407  invalid credentials` | Rejected by `-auth`: the header is there but isn't valid                 |
+| `ERROR connection from … refused: not in -allow`    | Closed by `-allow`: the client's address isn't in the list               |
 | `ERROR …`                                           | An error not tied to one request, such as a malformed request            |
 
 With `-v`, each forwarded request also prints four header blocks:
@@ -139,7 +169,8 @@ client ──TCP──▶ goproxy (127.0.0.1:8080)
 
 **Connections.** Each client connection runs in its own goroutine, with one
 `bufio.Reader` for the whole connection. Between requests the client has 60
-seconds to send the next one before the proxy closes the connection.
+seconds to send the next one before the proxy closes the connection. With
+`-allow`, a client outside the list is closed before it gets a goroutine.
 
 **Plain HTTP forwarding**
 
@@ -348,6 +379,12 @@ server for `CONNECT`), so they don't need internet access. They cover:
   response; forwarding and `CONNECT` with and without credentials; the check
   running on every request; the header never reaching the target; and the
   password never appearing in the log.
+- **Allowlist:** parsing the `-allow` value (CIDRs, bare IPv4 and IPv6
+  addresses, spaces, host bits, invalid and empty entries); matching
+  addresses inside and outside IPv4 and IPv6 networks, including the
+  IPv4-mapped form a `0.0.0.0` listener sees; a refused client closed with
+  no response and never reaching the target; the proxy accepting the next
+  client after a refusal; and `-allow` combined with `-auth`.
 
 ## Project layout
 
@@ -357,6 +394,7 @@ server for `CONNECT`), so they don't need internet access. They cover:
 | `proxy.go`   | `Proxy` type, timeouts, dialing the target, mapping dial errors to 502/504  |
 | `conn.go`    | Accept loop, per-connection request loop, reading requests, error responses |
 | `auth.go`    | `-auth` parsing, checking `Proxy-Authorization`, the `407` response         |
+| `allow.go`   | `-allow` parsing and checking client addresses against it                   |
 | `forward.go` | Hop-by-hop header removal and plain HTTP forwarding                         |
 | `tunnel.go`  | `CONNECT` tunnel and bidirectional copy                                     |
 | `logging.go` | Log line format                                                             |
@@ -371,9 +409,9 @@ Not supported yet, with the roadmap phase that plans it:
 
 - **Inspecting HTTPS content.** Tunnels are opaque. Reading HTTPS needs a
   local certificate authority and per-host certificates (MITM). _Phase 4._
-- A users file for authentication, a client allowlist, a destination policy
-  for `CONNECT`, and limits on header size, upstream response time and
-  concurrent connections. _Phase 1._
+- A users file for authentication, a destination policy for `CONNECT`, and
+  limits on header size, upstream response time and concurrent connections.
+  _Phase 1._
 - A configuration file, configurable timeouts, structured logs and graceful
   shutdown. _Phase 2._
 - Reusing connections to target servers, the `Via` header and WebSocket over

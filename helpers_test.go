@@ -34,12 +34,19 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// startProxy starts a proxy on a free port and returns its address and its
-// log. The timeouts are shorter than the real ones, so a failing test
-// doesn't hang for a minute.
+// startProxy starts a proxy on a free port of 127.0.0.1 and returns its
+// address and its log.
 func startProxy(t *testing.T, configure func(*Proxy)) (addr string, logs *syncBuffer) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return startProxyOn(t, "127.0.0.1:0", configure)
+}
+
+// startProxyOn is startProxy listening on laddr, for the tests that need
+// another address, such as 0.0.0.0. The timeouts are shorter than the real
+// ones, so a failing test doesn't hang for a minute.
+func startProxyOn(t *testing.T, laddr string, configure func(*Proxy)) (addr string, logs *syncBuffer) {
+	t.Helper()
+	ln, err := net.Listen("tcp", laddr)
 	if err != nil {
 		t.Fatal(err)
 	}

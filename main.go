@@ -16,6 +16,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "address the proxy listens on")
 	verbose := flag.Bool("v", false, "print the headers of every request and response")
 	authFlag := flag.String("auth", "", "require clients to authenticate as user:password (Basic)")
+	allowFlag := flag.String("allow", "", "only accept clients from these comma-separated CIDRs or IPs")
 	flag.Parse()
 
 	// Checked before listening, so a bad value never leaves the port open
@@ -26,6 +27,16 @@ func main() {
 		auth, err = parseAuthFlag(*authFlag)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "invalid -auth:", err)
+			os.Exit(1)
+		}
+	}
+
+	var allow []*net.IPNet
+	if *allowFlag != "" {
+		var err error
+		allow, err = parseAllowFlag(*allowFlag)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "invalid -allow:", err)
 			os.Exit(1)
 		}
 	}
@@ -41,6 +52,7 @@ func main() {
 	p := NewProxy(NewLogger(os.Stdout))
 	p.Verbose = *verbose
 	p.Auth = auth
+	p.Allow = allow
 
 	// Closing the listener makes Accept fail with net.ErrClosed, which Serve
 	// treats as a normal shutdown. Connections that are still open aren't

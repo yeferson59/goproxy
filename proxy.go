@@ -17,6 +17,10 @@ type Proxy struct {
 	// Proxy-Authorization (-auth). Empty means authentication is off, which
 	// is only safe while the proxy listens on 127.0.0.1.
 	Auth string
+	// Allow lists the networks clients may connect from (-allow). A
+	// connection from any other address is closed before anything is read.
+	// Empty means every client is allowed.
+	Allow []*net.IPNet
 	// DialTimeout limits how long dialing the target may take.
 	DialTimeout time.Duration
 	// IdleTimeout closes the connection to a client that doesn't send a new
