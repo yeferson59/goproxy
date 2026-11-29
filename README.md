@@ -39,7 +39,7 @@ Press `Ctrl+C` to stop the proxy.
 ## Usage
 
 ```sh
-go run . [-addr host:port] [-v] [-auth user:password] [-allow list]
+go run . [-addr host:port] [-v] [-auth user:password] [-allow list] [-open]
 # or build a binary (it is git-ignored)
 go build -o goproxy . && ./goproxy -v
 ```
@@ -50,14 +50,14 @@ go build -o goproxy . && ./goproxy -v
 | `-v`     | off              | Print the full headers of every HTTP request and response, before and after hop-by-hop headers are removed.    |
 | `-auth`  | off              | Require every client to send `user:password` with Basic authentication. See [Authentication](#authentication). |
 | `-allow` | off              | Only accept clients from these comma-separated CIDRs or IPs. See [Client allowlist](#client-allowlist).        |
+| `-open`  | off              | Start without `-auth` or `-allow` on a non-loopback address. See [Running open](#running-open).                |
 
 > [!WARNING]
-> Authentication and the client allowlist are off unless you pass `-auth` or
-> `-allow`. The proxy listens on `127.0.0.1` by default so it can't be used
-> as an open proxy by anyone on your network. Don't bind it to `0.0.0.0`
-> without `-auth` or `-allow`. Even with them, a client that gets in can
-> reach anything the host can reach, including private addresses. A
-> destination policy is planned in
+> The proxy listens on `127.0.0.1` by default, so nobody else on your
+> network can use it. On any other address it refuses to start unless
+> `-auth` or `-allow` is set (see [Running open](#running-open)). Even then,
+> a client that gets in can reach anything the host can reach, including
+> private addresses. A destination policy is planned in
 > [Phase 1 of the roadmap](ROADMAP.md#phase-1-safe-to-expose).
 
 **Using it from a browser:** set the HTTP and HTTPS proxy to
@@ -137,6 +137,42 @@ comma, stops the proxy at startup with `invalid -allow: …`.
 > Allowing that address lets in every client Windows relays, so in that
 > setup the scope of the Windows Firewall rule is what limits who gets in.
 > Use `-auth` as well.
+
+## Running open
+
+On an address other than loopback, goproxy refuses to start unless `-auth`
+or `-allow` is set:
+
+```sh
+go run . -addr 0.0.0.0:8080
+```
+
+```
+refusing to run an open proxy on 0.0.0.0:8080: add -auth or -allow, or pass -open
+```
+
+Loopback means `127.0.0.0/8` and `::1`, or a host name that resolves to one
+of them: `localhost`, or the machine's own name, which `/etc/hosts` often
+maps to `127.0.1.1`. `0.0.0.0`, `::` and an empty host (`-addr :8080`) mean
+every interface, so they count as exposed, and so does any LAN or public
+address. goproxy resolves `-addr` once, checks that address and listens on
+it, so a refusal never opens the port.
+
+`-open` lets goproxy start anyway, with a warning on every start:
+
+```
+warning: open proxy on 0.0.0.0:8080: anyone who can reach it can use it
+```
+
+It's a deliberate escape hatch for a network you fully control, not a
+supported mode: anyone who can reach the port can use the proxy, and
+through it reach whatever the host can reach. With `-auth` or `-allow`, or
+on loopback, `-open` changes nothing.
+
+If goproxy runs as a service on another address, as on the server below, its
+command line needs `-auth` or `-allow` (or `-open`) from this version on, or
+the service won't start. An `-addr` that doesn't resolve stops goproxy with
+`invalid -addr: …`.
 
 ## Reading the log
 
@@ -396,12 +432,16 @@ server for `CONNECT`), so they don't need internet access. They cover:
   IPv4-mapped form a `0.0.0.0` listener sees; a refused client closed with
   no response and never reaching the target; the proxy accepting the next
   client after a refusal; and `-allow` combined with `-auth`.
+- **Open-proxy check:** which listen addresses count as loopback
+  (`127.0.0.0/8`, `::1`, the IPv4-mapped form) and which count as exposed
+  (`0.0.0.0`, `::`, an empty host, LAN and private addresses), and `-auth`
+  or `-allow` lifting the refusal.
 
 ## Project layout
 
 | File         | Responsibility                                                              |
 | ------------ | --------------------------------------------------------------------------- |
-| `main.go`    | Flags, listener, `Ctrl+C` / `SIGTERM` shutdown                              |
+| `main.go`    | Flags, the open-proxy check, listener, `Ctrl+C` / `SIGTERM` shutdown        |
 | `proxy.go`   | `Proxy` type, timeouts, dialing the target, mapping dial errors to 502/504  |
 | `conn.go`    | Accept loop, per-connection request loop, reading requests, error responses |
 | `auth.go`    | `-auth` parsing, checking `Proxy-Authorization`, the `407` response         |
@@ -431,7 +471,8 @@ Not supported yet, with the roadmap phase that plans it:
   _Phase 5._
 
 Out of scope: production-grade performance, HTTP/3, reverse proxy features,
-and running as an open proxy.
+and running as an open proxy. `-open` exists as an escape hatch, not as a
+supported mode.
 
 [ROADMAP.md](ROADMAP.md) has the planned order, the gaps found in the
 current code, and the principles every change keeps: standard library only,

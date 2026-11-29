@@ -117,7 +117,7 @@ to run on a LAN or a server.
 - [x] **Client allowlist.** With `-allow 192.168.40.0/24,127.0.0.1/32`,
   connections from any other address are closed right after `Accept`.
   - *Teaches:* `net.ParseCIDR` and `RemoteAddr`.
-- [ ] **Refuse to run open by accident.** On a non-loopback address, refuse to
+- [x] **Refuse to run open by accident.** On a non-loopback address, refuse to
   start without `-auth` or `-allow`, unless `-open` is given explicitly.
 - [ ] **Destination policy.**
   - `CONNECT` only to port 443 by default (`-connect-ports 443,8443`). Other
@@ -277,6 +277,7 @@ Still not planned:
 - `http.Server`, `http.Transport`, `http.Client`, `httputil.ReverseProxy` or
   third-party proxy libraries inside the proxy.
 - HTTP/3 (QUIC).
-- Running as an open proxy. Any mode that accepts connections from other
-  machines requires authentication or an allowlist (Phase 1).
+- Running as an open proxy. On an address other than loopback, goproxy
+  requires authentication or an allowlist. `-open` overrides that as an
+  escape hatch, not as a supported mode.
 - Reverse proxy features.
