@@ -59,3 +59,28 @@ func parseAllowFlag(s string) ([]*net.IPNet, error) {
 
 	return allowList, nil
 }
+
+// allowed reports whether a client connecting from addr may use the proxy.
+// With Allow empty, every client may. Otherwise the client's IP must fall
+// inside one of the networks. A proxy listening on 0.0.0.0 sees IPv4
+// clients as IPv4-mapped IPv6 addresses (::ffff:a.b.c.d), and those still
+// match IPv4 networks. An address that isn't TCP has no IP to check and is
+// refused, so the check fails closed instead of letting the client in.
+func (p *Proxy) allowed(addr net.Addr) bool {
+	if len(p.Allow) == 0 {
+		return true
+	}
+
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+
+	for _, ipnet := range p.Allow {
+		if ipnet.Contains(tcpAddr.IP) {
+			return true
+		}
+	}
+
+	return false
+}
