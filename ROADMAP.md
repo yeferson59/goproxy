@@ -114,7 +114,7 @@ to run on a LAN or a server.
   - *Tests:* no header gives `407`, a wrong password gives `407`, the right
     one is forwarded and the header never reaches the target. The same for
     `CONNECT`.
-- [ ] **Client allowlist.** With `-allow 192.168.40.0/24,127.0.0.1/32`,
+- [x] **Client allowlist.** With `-allow 192.168.40.0/24,127.0.0.1/32`,
   connections from any other address are closed right after `Accept`.
   - *Teaches:* `net.ParseCIDR` and `RemoteAddr`.
 - [ ] **Refuse to run open by accident.** On a non-loopback address, refuse to
