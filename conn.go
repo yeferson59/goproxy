@@ -16,6 +16,11 @@ import (
 // When Accept fails with net.ErrClosed, Serve returns nil: closing the
 // listener is how the proxy shuts down on Ctrl+C. Any other error is
 // returned.
+//
+// A client outside -allow is refused before it gets a goroutine or a
+// single byte is read from it. The connection is closed without an
+// answer: any response, even a 403, would tell a scanner there is a
+// proxy on this port.
 func (p *Proxy) Serve(ln net.Listener) error {
 	defer ln.Close()
 
@@ -27,6 +32,14 @@ func (p *Proxy) Serve(ln net.Listener) error {
 			}
 
 			return err
+		}
+
+		if !p.allowed(conn.RemoteAddr()) {
+			p.Log.Errorf("connection from %s refused: not in -allow", conn.RemoteAddr())
+
+			conn.Close()
+
+			continue
 		}
 
 		go p.handleConn(conn)
