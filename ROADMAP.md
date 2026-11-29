@@ -119,7 +119,7 @@ to run on a LAN or a server.
   - *Teaches:* `net.ParseCIDR` and `RemoteAddr`.
 - [x] **Refuse to run open by accident.** On a non-loopback address, refuse to
   start without `-auth` or `-allow`, unless `-open` is given explicitly.
-- [ ] **Destination policy.**
+- [x] **Destination policy.**
   - `CONNECT` only to port 443 by default (`-connect-ports 443,8443`). Other
     ports get `403`. This stops the tunnel being used for things like SMTP
     spam.
