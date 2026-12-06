@@ -58,6 +58,7 @@ func startProxyOn(t *testing.T, laddr string, configure func(*Proxy)) (addr stri
 	p.DialTimeout = 2 * time.Second
 	p.IdleTimeout = 5 * time.Second
 	p.ResponseHeaderTimeout = 2 * time.Second
+	p.StallTimeout = 2 * time.Second
 	p.ConnectPorts = nil
 	p.AllowPrivate = true
 	if configure != nil {

@@ -3,6 +3,8 @@ package main
 import (
 	"io"
 	"math"
+	"net"
+	"time"
 )
 
 // headerLimiter sits between the client connection and handleConn's
@@ -21,8 +23,10 @@ type headerLimiter struct {
 	remain int64
 }
 
+// NewHeaderLimiter returns a headerLimiter over r. Its budget starts spent:
+// handleConn sets one with setLimit before each request.
 func NewHeaderLimiter(r io.Reader) *headerLimiter {
-	return &headerLimiter{r: r}
+	return new(headerLimiter{r: r})
 }
 
 // Read reads from r, but never more than the bytes left in the budget.
@@ -64,4 +68,61 @@ func (l *headerLimiter) spent() bool {
 	}
 
 	return false
+}
+
+// deadlineConn is a net.Conn that renews its read or write deadline right
+// before each Read or Write, so the connection fails only when no data
+// moves for the timeout, not when a large transfer simply takes long. A
+// zero timeout leaves that deadline alone, so the code that owns the
+// connection can still set an absolute one, such as handleConn's
+// IdleTimeout or forward's ResponseHeaderTimeout.
+//
+// The timeouts change with the phase of the connection, by assigning the
+// fields. That happens only in the goroutine that owns the connection,
+// before any copy goroutines start.
+type deadlineConn struct {
+	net.Conn
+	readTimeout  time.Duration // 0: Read leaves the deadline alone
+	writeTimeout time.Duration // 0: Write leaves the deadline alone
+}
+
+// NewDeadlineConn wraps c with writes renewing writeTimeout and reads left
+// alone; the owner turns read renewal on by setting readTimeout.
+func NewDeadlineConn(c net.Conn, writeTimeout time.Duration) *deadlineConn {
+	return new(deadlineConn{Conn: c, writeTimeout: writeTimeout})
+}
+
+// Read renews the read deadline when readTimeout is set, then reads.
+func (c *deadlineConn) Read(p []byte) (int, error) {
+	if c.readTimeout == 0 {
+		return c.Conn.Read(p)
+	}
+
+	c.SetReadDeadline(time.Now().Add(c.readTimeout))
+
+	return c.Conn.Read(p)
+}
+
+// Write renews the write deadline when writeTimeout is set, then writes.
+func (c *deadlineConn) Write(p []byte) (int, error) {
+	if c.writeTimeout == 0 {
+		return c.Conn.Write(p)
+	}
+
+	c.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+
+	return c.Conn.Write(p)
+}
+
+// CloseWrite closes only the write half when the wrapped connection
+// supports it (TCP does). It has to be spelled out: embedding net.Conn
+// promotes only the interface's methods, and closeWrite in tunnel.go finds
+// CloseWrite by type assertion, so without it a wrapped connection would
+// never half-close.
+func (c *deadlineConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+
+	return nil
 }

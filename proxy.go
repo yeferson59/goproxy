@@ -46,6 +46,13 @@ type Proxy struct {
 	// accepts the connection and never answers would otherwise hold the
 	// client and a goroutine forever. It doesn't cover the body.
 	ResponseHeaderTimeout time.Duration
+	// StallTimeout limits how long a single read or write that moves data
+	// may block: writes to the client and to the target, and reads of the
+	// request and response bodies. Each read or write renews it, so a long
+	// transfer that keeps moving is never cut, but one that stops for this
+	// long is. Tunnel reads are exempt: an open tunnel may sit idle for a
+	// long time.
+	StallTimeout time.Duration
 	// Dial replaces the connection to the target. When nil, real TCP is
 	// used. Tests swap it to simulate failures that are hard to trigger,
 	// such as a timeout.
@@ -54,8 +61,8 @@ type Proxy struct {
 
 // NewProxy creates a Proxy with the defaults: CONNECT only to port 443,
 // 10 s to dial the target, 60 s of client inactivity between requests,
-// 64 KB of request line plus headers and 30 s for the target's response
-// headers.
+// 64 KB of request line plus headers, 30 s for the target's response
+// headers and 30 s for any read or write to stall.
 func NewProxy(log *Logger) *Proxy {
 	return new(Proxy{
 		Log:                   log,
@@ -64,6 +71,7 @@ func NewProxy(log *Logger) *Proxy {
 		IdleTimeout:           60 * time.Second,
 		MaxHeaderBytes:        64 << 10,
 		ResponseHeaderTimeout: 30 * time.Second,
+		StallTimeout:          30 * time.Second,
 	})
 }
 

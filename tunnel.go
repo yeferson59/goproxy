@@ -32,9 +32,13 @@ func closeWrite(c net.Conn) {
 //
 // The upstream copy reads from br, not from client: br may already hold the
 // start of the TLS handshake, sent together with the CONNECT line. When a
-// copy finishes, it closes only the write half of the other side. Tunnels
-// have no idle timeout, because a browser tab can keep one open for a long
-// time. handleConn closes client when tunnel returns.
+// copy finishes with a clean EOF, it closes only the write half of the
+// other side. When a copy fails instead, for example a write that stalls
+// for StallTimeout because the other side stopped reading, it closes both
+// connections: the other copy is blocked in a Read that would otherwise
+// wait forever. Tunnel reads have no timeout, because a browser tab can
+// keep one open for a long time. handleConn closes client when tunnel
+// returns.
 func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	target := req.Host
 	host, port, err := net.SplitHostPort(target)
@@ -84,6 +88,8 @@ func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	}
 	defer up.Close()
 
+	upc := NewDeadlineConn(up, p.StallTimeout)
+
 	if _, err := client.Write(fmt.Appendf([]byte{}, "HTTP/1.1 %d Connection Established\r\n\r\n", http.StatusOK)); err != nil {
 		p.Log.Errorf("writing response to %s: %v", client.RemoteAddr(), err)
 
@@ -98,13 +104,29 @@ func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
-		downBytes, _ = io.Copy(client, up)
+		var err error
+
+		downBytes, err = io.Copy(client, upc)
+		if err != nil {
+			client.Close()
+			up.Close()
+
+			return
+		}
 
 		closeWrite(client)
 	})
 
 	wg.Go(func() {
-		upBytes, _ = io.Copy(up, br)
+		var err error
+
+		upBytes, err = io.Copy(upc, br)
+		if err != nil {
+			client.Close()
+			up.Close()
+
+			return
+		}
 
 		closeWrite(up)
 	})

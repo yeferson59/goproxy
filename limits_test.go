@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -226,5 +229,299 @@ func TestResponseHeaderTimeoutSparesSlowBody(t *testing.T) {
 	}
 	if body := readBody(t, resp.Body); body != "aaaaaa" {
 		t.Errorf("body = %q, want %q", body, "aaaaaa")
+	}
+}
+
+// --- Stall timeout ---
+
+// tcpPair returns both ends of a real TCP connection on 127.0.0.1.
+func tcpPair(t *testing.T) (a, b net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	a, err = net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = <-accepted
+	if b == nil {
+		t.Fatal("accepting the other end failed")
+	}
+	t.Cleanup(func() {
+		a.Close()
+		b.Close()
+	})
+	return a, b
+}
+
+// expectReadTimeout requires a Read on c to fail with a timeout within a
+// second. The Read runs in a goroutine so a missing deadline fails the
+// test instead of hanging it; closing c at cleanup releases it.
+func expectReadTimeout(t *testing.T, c net.Conn, why string) {
+	t.Helper()
+	errc := make(chan error, 1)
+	go func() {
+		_, err := c.Read(make([]byte, 1))
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("Read = %v, want a timeout (%s)", err, why)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("Read still blocked after 1s (%s)", why)
+	}
+}
+
+// floodingTarget is a target that writes 32 KB chunks as fast as it can
+// until a write fails, then closes stopped. With httpReply it first reads
+// the request's headers and sends the head of a 1 GB response; without it,
+// it floods right after accepting, as the far end of a tunnel.
+func floodingTarget(t *testing.T, httpReply bool) (addr string, stopped <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	done := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		defer close(done)
+		if httpReply {
+			br := bufio.NewReader(conn)
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if line == "\r\n" {
+					break
+				}
+			}
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n")
+		}
+		chunk := make([]byte, 32<<10)
+		for {
+			if _, err := conn.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+	return ln.Addr().String(), done
+}
+
+func TestDeadlineConnCloseWrite(t *testing.T) {
+	a, b := tcpPair(t)
+
+	closeWrite(&deadlineConn{Conn: a})
+
+	b.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := b.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("peer Read = %d, %v; want 0, io.EOF (the wrapper has to pass CloseWrite on)", n, err)
+	}
+}
+
+// Six bytes 50 ms apart take 300 ms in all, longer than the 200 ms
+// timeout: they only all arrive if each Read renews the deadline. Then the
+// peer goes quiet and the next Read has to time out.
+func TestDeadlineConnRenewsReads(t *testing.T) {
+	a, b := tcpPair(t)
+	dc := &deadlineConn{Conn: a, readTimeout: 200 * time.Millisecond}
+	go func() {
+		for range 6 {
+			time.Sleep(50 * time.Millisecond)
+			b.Write([]byte("x"))
+		}
+	}()
+
+	buf := make([]byte, 1)
+	for i := range 6 {
+		if _, err := dc.Read(buf); err != nil {
+			t.Fatalf("read %d: %v (the deadline has to renew while bytes keep coming)", i+1, err)
+		}
+	}
+	expectReadTimeout(t, dc, "the peer went quiet longer than readTimeout")
+}
+
+// With readTimeout at zero, a deadline set by whoever owns the connection
+// has to stay in force: Read mustn't clear or replace it.
+func TestDeadlineConnZeroLeavesDeadline(t *testing.T) {
+	a, _ := tcpPair(t)
+	dc := &deadlineConn{Conn: a}
+
+	dc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	expectReadTimeout(t, dc, "the absolute deadline set before Read")
+}
+
+// A target that sends the headers and part of the body, then goes quiet.
+// The headers are out, so the proxy can only cut the connection; the
+// client sees a body shorter than its Content-Length.
+func TestForwardTargetStallsBody(t *testing.T) {
+	target := stallingTarget(t, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+	addr, logs := startProxy(t, func(p *Proxy) { p.StallTimeout = 200 * time.Millisecond })
+	conn, br := rawConn(t, addr)
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	io.WriteString(conn, "GET http://"+target+"/ HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+
+	resp := readResponse(t, br, "GET")
+	if resp.StatusCode != 200 {
+		t.Errorf("StatusCode = %d, want 200", resp.StatusCode)
+	}
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("reading the body: %v; want io.ErrUnexpectedEOF (the proxy closing after the stall), not our own deadline", err)
+	}
+	waitForLog(t, logs, "i/o timeout")
+}
+
+// A client that asks for a big response and stops reading it. Once the
+// socket buffers fill, the proxy's writes block; after StallTimeout it
+// gives up and closes the target too, which ends the target's writes.
+func TestForwardClientStopsReading(t *testing.T) {
+	target, stopped := floodingTarget(t, true)
+	addr, logs := startProxy(t, func(p *Proxy) { p.StallTimeout = 300 * time.Millisecond })
+	conn, _ := rawConn(t, addr)
+	// A small receive buffer fills sooner.
+	conn.(*net.TCPConn).SetReadBuffer(4096)
+
+	io.WriteString(conn, "GET http://"+target+"/ HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the target was still writing after 3s: the proxy never gave up on a client that stopped reading")
+	}
+	waitForLog(t, logs, "i/o timeout")
+}
+
+// net/http hides the timeout from reading the client's body (see forward),
+// so a stalled upload ends in 502; the log still says what happened.
+func TestForwardClientStallsBody502(t *testing.T) {
+	o := newOrigin(t)
+	addr, logs := startProxy(t, func(p *Proxy) { p.StallTimeout = 200 * time.Millisecond })
+	conn, br := rawConn(t, addr)
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	// Content-Length promises 10 bytes and only 5 come.
+	io.WriteString(conn, "POST "+o.URL+"/echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello")
+
+	resp := readResponse(t, br, "POST")
+	readBody(t, resp.Body)
+	if resp.StatusCode != 502 {
+		t.Errorf("StatusCode = %d, want 502", resp.StatusCode)
+	}
+	waitForLog(t, logs, "read tcp")
+	if !strings.Contains(logs.String(), "i/o timeout") {
+		t.Errorf("log doesn't show the timeout:\n%s", logs.String())
+	}
+}
+
+// A target that never reads the upload. The client keeps writing, so the
+// proxy's writes to the target are what stall. The proxy answers while the
+// client is still sending, which can turn the response into a reset, so
+// the test reads the log instead.
+func TestForwardTargetStopsReadingUpload(t *testing.T) {
+	target := stallingTarget(t, "")
+	addr, logs := startProxy(t, func(p *Proxy) { p.StallTimeout = 300 * time.Millisecond })
+	conn, _ := rawConn(t, addr)
+
+	io.WriteString(conn, "POST http://"+target+"/ HTTP/1.1\r\nHost: "+target+"\r\nContent-Length: 67108864\r\n\r\n")
+	go func() {
+		chunk := make([]byte, 64<<10)
+		for {
+			if _, err := conn.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+
+	waitForLog(t, logs, " 502  ")
+	if !strings.Contains(logs.String(), "write tcp") {
+		t.Errorf("log doesn't show the stalled write to the target:\n%s", logs.String())
+	}
+}
+
+// An upload that keeps moving, one byte every 100 ms, takes 600 ms in all:
+// three times StallTimeout, and it still has to go through.
+func TestForwardSlowUploadKeepsMoving(t *testing.T) {
+	o := newOrigin(t)
+	addr, _ := startProxy(t, func(p *Proxy) { p.StallTimeout = 200 * time.Millisecond })
+	conn, br := rawConn(t, addr)
+
+	io.WriteString(conn, "POST "+o.URL+"/echo HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n")
+	for range 6 {
+		time.Sleep(100 * time.Millisecond)
+		io.WriteString(conn, "a")
+	}
+
+	resp := readResponse(t, br, "POST")
+	if resp.StatusCode != 200 {
+		t.Errorf("StatusCode = %d, want 200", resp.StatusCode)
+	}
+	if body := readBody(t, resp.Body); body != "aaaaaa" {
+		t.Errorf("body = %q, want %q", body, "aaaaaa")
+	}
+}
+
+// In a tunnel, a client that stops reading stalls the copy toward it. The
+// other copy is waiting on the client, which sends nothing, so it only
+// ends if the tunnel tears both down when one fails.
+func TestTunnelClientStopsReading(t *testing.T) {
+	target, _ := floodingTarget(t, false)
+	addr, logs := startProxy(t, func(p *Proxy) { p.StallTimeout = 300 * time.Millisecond })
+	conn, _ := connect(t, addr, target, "")
+	conn.(*net.TCPConn).SetReadBuffer(4096)
+
+	waitForLog(t, logs, "closed  0B↑")
+}
+
+// Between requests the client gets IdleTimeout, not StallTimeout: the read
+// renewal used while forwarding has to be off again once the request is
+// done.
+func TestKeepAliveIdleNotCutByStallTimeout(t *testing.T) {
+	o := newOrigin(t)
+	addr, _ := startProxy(t, func(p *Proxy) {
+		p.StallTimeout = 200 * time.Millisecond
+		p.IdleTimeout = 2 * time.Second
+	})
+	conn, br := rawConn(t, addr)
+
+	for i := range 2 {
+		if i == 1 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		io.WriteString(conn, "GET "+o.URL+"/ HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResponse(t, br, "GET")
+		readBody(t, resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("request %d: StatusCode = %d, want 200", i+1, resp.StatusCode)
+		}
+	}
+}
+
+// A quiet tunnel isn't a stall: tunnel reads don't get StallTimeout.
+func TestTunnelReadsHaveNoStallTimeout(t *testing.T) {
+	addr, _ := startProxy(t, func(p *Proxy) { p.StallTimeout = 200 * time.Millisecond })
+	conn, br := connect(t, addr, echoServer(t), "")
+
+	time.Sleep(500 * time.Millisecond)
+	io.WriteString(conn, "still here")
+	if got := readN(t, br, len("still here")); got != "still here" {
+		t.Errorf("echo returned %q, want %q", got, "still here")
 	}
 }

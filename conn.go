@@ -52,8 +52,12 @@ func (p *Proxy) Serve(ln net.Listener) error {
 // A single bufio.Reader serves the whole connection, because it may already
 // hold bytes that come after the current request: the next request, or the
 // start of a TLS handshake after a CONNECT. Each request gets p.IdleTimeout
-// to arrive. The deadline is cleared once the request is read, so a slow
-// body or a long tunnel isn't cut short.
+// to arrive. Once it's read, that deadline is cleared and the connection's
+// deadlineConn takes over: while forwarding, every read and write renews
+// StallTimeout, so a slow body is fine as long as it keeps moving; in a
+// tunnel only writes do, because a tunnel may sit idle. The read renewal
+// is switched off again before waiting for the next request, or it would
+// replace IdleTimeout.
 //
 // A CONNECT hands the connection over to the tunnel, since it no longer
 // speaks HTTP after that. Any other method is forwarded, and the loop goes
@@ -69,21 +73,23 @@ func (p *Proxy) Serve(ln net.Listener) error {
 // forward and tunnel, so neither path can skip it and credentials on one
 // request don't carry over to the next.
 func (p *Proxy) handleConn(client net.Conn) {
-	lim := NewHeaderLimiter(client)
+	dc := NewDeadlineConn(client, p.StallTimeout)
+	lim := NewHeaderLimiter(dc)
 	buf := bufio.NewReader(lim)
 
-	defer client.Close()
+	defer dc.Close()
 
 	for {
-		client.SetReadDeadline(time.Now().Add(p.IdleTimeout))
+		dc.readTimeout = 0
+		dc.SetReadDeadline(time.Now().Add(p.IdleTimeout))
 		lim.setLimit(int64(p.MaxHeaderBytes) + 4096)
 
 		req, err := readRequest(buf)
 		if err != nil {
 			if lim.spent() {
-				writeError(client, http.StatusRequestHeaderFieldsTooLarge, "request headers too large")
+				writeError(dc, http.StatusRequestHeaderFieldsTooLarge, "request headers too large")
 
-				p.Log.Errorf("request from %s: headers over %d bytes", client.RemoteAddr(), p.MaxHeaderBytes)
+				p.Log.Errorf("request from %s: headers over %d bytes", dc.RemoteAddr(), p.MaxHeaderBytes)
 
 				return
 			}
@@ -95,15 +101,15 @@ func (p *Proxy) handleConn(client net.Conn) {
 				return
 			}
 
-			p.Log.Errorf("malformed request from %s: %v", client.RemoteAddr(), err)
+			p.Log.Errorf("malformed request from %s: %v", dc.RemoteAddr(), err)
 
-			writeError(client, http.StatusBadRequest, "malformed request")
+			writeError(dc, http.StatusBadRequest, "malformed request")
 
 			return
 		}
 
 		lim.setUnlimited()
-		client.SetReadDeadline(time.Time{})
+		dc.SetReadDeadline(time.Time{})
 
 		target := req.Host
 
@@ -114,7 +120,7 @@ func (p *Proxy) handleConn(client net.Conn) {
 		}
 
 		if err := p.checkAuth(req); err != nil {
-			writeAuthRequired(client)
+			writeAuthRequired(dc)
 
 			p.Log.HTTPError(req.Method, target, http.StatusProxyAuthRequired, err)
 
@@ -122,11 +128,15 @@ func (p *Proxy) handleConn(client net.Conn) {
 		}
 
 		if isNotConnect {
-			if !p.forward(client, req) {
+			dc.readTimeout = p.StallTimeout
+
+			if !p.forward(dc, req) {
 				return
 			}
 		} else {
-			p.tunnel(client, buf, req)
+			dc.readTimeout = 0
+
+			p.tunnel(dc, buf, req)
 
 			return
 		}

@@ -29,6 +29,9 @@ func TestNewProxyDefaults(t *testing.T) {
 	if p.ResponseHeaderTimeout != 30*time.Second {
 		t.Errorf("ResponseHeaderTimeout = %v, want 30s", p.ResponseHeaderTimeout)
 	}
+	if p.StallTimeout != 30*time.Second {
+		t.Errorf("StallTimeout = %v, want 30s", p.StallTimeout)
+	}
 	if p.Verbose {
 		t.Errorf("Verbose should start as false")
 	}

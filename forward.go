@@ -42,6 +42,13 @@ func removeHopByHop(h http.Header) {
 // the address, 502 or 504 when the target can't be reached, 504 when it
 // doesn't send its response headers within ResponseHeaderTimeout, and 502
 // when it doesn't send a valid response.
+//
+// A body that stalls for StallTimeout, on either side, also ends the
+// request. While the request body is copied to the target, Request.Write
+// wraps any error in a type with no Unwrap, so a stalled upload isn't seen
+// as a timeout and gets 502, not 504; the log keeps the "i/o timeout"
+// text. A stalled response body can't be answered at all, because the
+// headers are already out: the connection is closed.
 func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 	start := time.Now()
 	target := req.URL.String()
@@ -93,11 +100,13 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 	}
 	defer up.Close()
 
+	upc := NewDeadlineConn(up, p.StallTimeout)
+
 	// Write sends the request in origin form ("GET /path HTTP/1.1"), which is
 	// how you talk to a server. WriteProxy would send it in absolute form
 	// ("GET http://host/path HTTP/1.1"), which is how the client talked to the
 	// proxy. Going from one form to the other is part of the proxy's job.
-	if err := req.Write(up); err != nil {
+	if err := req.Write(upc); err != nil {
 		status := statusForUpstreamError(err)
 
 		writeError(client, status, err.Error())
@@ -107,9 +116,9 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 		return keepAlive
 	}
 
-	up.SetReadDeadline(time.Now().Add(p.ResponseHeaderTimeout))
+	upc.SetReadDeadline(time.Now().Add(p.ResponseHeaderTimeout))
 
-	upBr := bufio.NewReader(up)
+	upBr := bufio.NewReader(upc)
 
 	// Passing req lets ReadResponse know that a response to HEAD has no body.
 	// Interim 1xx responses are skipped: with Expect: 100-continue the target
@@ -129,7 +138,7 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 		return keepAlive
 	}
 
-	up.SetReadDeadline(time.Time{})
+	upc.readTimeout = p.StallTimeout
 
 	defer resp.Body.Close()
 
