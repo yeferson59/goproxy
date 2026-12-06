@@ -23,6 +23,9 @@ func TestNewProxyDefaults(t *testing.T) {
 	if p.IdleTimeout != 60*time.Second {
 		t.Errorf("IdleTimeout = %v, want 60s", p.IdleTimeout)
 	}
+	if p.MaxHeaderBytes != 64<<10 {
+		t.Errorf("MaxHeaderBytes = %d, want %d (64 KB)", p.MaxHeaderBytes, 64<<10)
+	}
 	if p.Verbose {
 		t.Errorf("Verbose should start as false")
 	}

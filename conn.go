@@ -60,21 +60,34 @@ func (p *Proxy) Serve(ln net.Listener) error {
 // on while forward reports that the connection can stay open.
 //
 // A client that hangs up or stays idle is closed without logging: browsers
-// open spare connections and drop them. Any other read error gets a 400.
+// open spare connections and drop them. A request line plus headers over
+// MaxHeaderBytes gets a 431; the budget is checked first, because running
+// out of it looks like a hang-up (io.EOF) to http.ReadRequest. Any other
+// read error gets a 400.
 //
 // Authentication is checked on every request, before choosing between
 // forward and tunnel, so neither path can skip it and credentials on one
 // request don't carry over to the next.
 func (p *Proxy) handleConn(client net.Conn) {
-	buf := bufio.NewReader(client)
+	lim := NewHeaderLimiter(client)
+	buf := bufio.NewReader(lim)
 
 	defer client.Close()
 
 	for {
 		client.SetReadDeadline(time.Now().Add(p.IdleTimeout))
+		lim.setLimit(int64(p.MaxHeaderBytes) + 4096)
 
 		req, err := readRequest(buf)
 		if err != nil {
+			if lim.spent() {
+				writeError(client, http.StatusRequestHeaderFieldsTooLarge, "request headers too large")
+
+				p.Log.Errorf("request from %s: headers over %d bytes", client.RemoteAddr(), p.MaxHeaderBytes)
+
+				return
+			}
+
 			var netErr net.Error
 			isTimeout := errors.As(err, &netErr) && netErr.Timeout()
 
@@ -89,6 +102,7 @@ func (p *Proxy) handleConn(client net.Conn) {
 			return
 		}
 
+		lim.setUnlimited()
 		client.SetReadDeadline(time.Time{})
 
 		target := req.Host

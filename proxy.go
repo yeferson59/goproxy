@@ -37,6 +37,10 @@ type Proxy struct {
 	// IdleTimeout closes the connection to a client that doesn't send a new
 	// request within that time.
 	IdleTimeout time.Duration
+	// MaxHeaderBytes caps the request line plus headers of each request. A
+	// client that sends more gets 431, so it can't make the proxy buffer an
+	// endless header block. Bodies and tunnel bytes don't count.
+	MaxHeaderBytes int
 	// Dial replaces the connection to the target. When nil, real TCP is
 	// used. Tests swap it to simulate failures that are hard to trigger,
 	// such as a timeout.
@@ -44,13 +48,15 @@ type Proxy struct {
 }
 
 // NewProxy creates a Proxy with the defaults: CONNECT only to port 443,
-// 10 s to dial the target and 60 s of client inactivity between requests.
+// 10 s to dial the target, 60 s of client inactivity between requests and
+// 64 KB of request line plus headers.
 func NewProxy(log *Logger) *Proxy {
 	return new(Proxy{
-		Log:          log,
-		ConnectPorts: []int{443},
-		DialTimeout:  10 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Log:            log,
+		ConnectPorts:   []int{443},
+		DialTimeout:    10 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 64 << 10,
 	})
 }
 
