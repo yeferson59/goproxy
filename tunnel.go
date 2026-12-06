@@ -37,7 +37,7 @@ func closeWrite(c net.Conn) {
 // time. handleConn closes client when tunnel returns.
 func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	target := req.Host
-	host, port, err := net.SplitHostPort(req.Host)
+	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		writeError(client, http.StatusBadRequest, "CONNECT needs host:port")
 
