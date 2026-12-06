@@ -1,6 +1,6 @@
 # goproxy roadmap
 
-Last updated: 2026-11-26
+Last updated: 2026-12-06
 
 This roadmap replaces the original design spec and implementation plan. It
 records what goproxy does today, the decisions that still hold, the gaps found
@@ -26,6 +26,14 @@ Stage 1, the forward proxy, is done and verified:
   `-race`, and `go vet` and `gofmt` are clean.
 - **Real use.** Tested with curl, a Windows browser, an iPhone on the LAN
   (`-addr 0.0.0.0:8080`), and as a systemd service on an Ubuntu 24.04 server.
+
+Phase 1, safe to expose, is done too. It added proxy authentication
+(`-auth`), a client allowlist (`-allow`), a refusal to run open by accident
+(`-open`), a destination policy (`-connect-ports`, `-allow-private`) and
+limits: a 64 KB header cap, a 30 s response-header timeout, a 30 s stall
+timeout on every read and write that moves data, `-max-conns` and
+`-tunnel-idle`. The suite now has 102 test functions, still against local
+servers only.
 
 ## Principles that still apply
 
@@ -63,6 +71,10 @@ by a phase below.
 | Shutdown only closes the listener. Open tunnels are cut when the process exits, including on `systemctl restart`. | `main.go` | 2 |
 | Timeouts are hard-coded. | `proxy.go:28` | 2 |
 | No `Via` header. RFC 9110 §7.6.3 requires proxies to add one. | `forward.go` | 3 |
+
+The gaps marked Phases 0 and 1 are fixed. They stay listed as the record of
+what those phases were for, and their line numbers point to the code as it
+was then.
 
 ## Order
 
@@ -130,7 +142,7 @@ to run on a LAN or a server.
     rebinding). `net.Dialer.Control` sees the final address.
   - *Teaches:* SSRF, and why a proxy on a cloud server is a door to its
     metadata service.
-- [ ] **Limits.**
+- [x] **Limits.**
   - Cap the request line plus headers (for example, 64 KB) by counting the
     bytes read while parsing and resetting the count for each request. Over
     the limit, reply `431 Request Header Fields Too Large`.
@@ -138,6 +150,11 @@ to run on a LAN or a server.
     read deadline on the upstream connection until `ReadResponse` returns.
     If it expires, reply `504`.
   - Add a write deadline toward the client, renewed while data flows.
+    *Done as a wider stall timeout:* every read and write that moves data,
+    on both the client and the target side, gets 30 s that renew on each
+    one, so bodies that stop halfway can't hang a goroutine either. A body
+    that stalls while the request is being sent gets `502`, not `504`,
+    because `Request.Write` hides the timeout.
   - Cap concurrent connections with `-max-conns`, using a semaphore channel.
     When it's full, reply `503`.
   - Add an optional idle timeout for tunnels with `-tunnel-idle`, off by
@@ -145,7 +162,7 @@ to run on a LAN or a server.
   - *Tests:* trigger each limit with a local fake client or fake server.
 
 **Done when** the proxy can run on `0.0.0.0` with `-auth` and none of the gaps
-marked Phase 1 can be reproduced.
+marked Phase 1 can be reproduced. *Met on 2026-12-06.*
 
 ## Phase 2: Observability and operations
 

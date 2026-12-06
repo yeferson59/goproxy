@@ -40,7 +40,7 @@ Press `Ctrl+C` to stop the proxy.
 
 ```sh
 go run . [-addr host:port] [-v] [-auth user:password] [-allow list] [-open]
-         [-connect-ports list] [-allow-private]
+         [-connect-ports list] [-allow-private] [-max-conns n] [-tunnel-idle d]
 # or build a binary (it is git-ignored)
 go build -o goproxy . && ./goproxy -v
 ```
@@ -54,6 +54,8 @@ go build -o goproxy . && ./goproxy -v
 | `-open`          | off              | Start without `-auth` or `-allow` on a non-loopback address. See [Running open](#running-open).                              |
 | `-connect-ports` | `443`            | Ports a `CONNECT` tunnel may reach, comma-separated. See [Destination policy](#destination-policy).                          |
 | `-allow-private` | off              | Let the proxy connect to loopback, private, link-local and its own addresses. See [Destination policy](#destination-policy). |
+| `-max-conns`     | `512`            | Maximum client connections served at once; `0` for no limit. See [Limits](#limits).                                          |
+| `-tunnel-idle`   | off              | Close a `CONNECT` tunnel after this long with no data either way, such as `10m`. See [Limits](#limits).                      |
 
 > [!WARNING]
 > The proxy listens on `127.0.0.1` by default, so nobody else on your
@@ -238,6 +240,74 @@ applies.
 > proxy for `localhost` anyway. If goproxy runs as a service whose clients
 > need private addresses, add `-allow-private` to its command line.
 
+## Limits
+
+These limits keep one client, or one slow target, from holding the proxy's
+goroutines and sockets forever, and keep a flood of connections from using
+up the host.
+
+| Limit                                             | Default | When it's hit                                                     |
+| ------------------------------------------------- | ------- | ----------------------------------------------------------------- |
+| Request line plus headers                         | 64 KB   | `431 Request Header Fields Too Large`, then the connection closes |
+| Waiting for the target's response headers         | 30 s    | `504 Gateway Timeout`                                             |
+| A single read or write that moves no data         | 30 s    | The request ends (see *Stalls* below)                             |
+| Client connections at once (`-max-conns`)         | 512     | A new client gets `503 Service Unavailable`                       |
+| A tunnel with no data either way (`-tunnel-idle`) | off     | The tunnel closes                                                 |
+
+Only `-max-conns` and `-tunnel-idle` are flags for now. The other values
+are fixed until the configuration work in Phase 2.
+
+**Header cap.** goproxy counts the bytes it reads for each request's line
+and headers and stops at the limit, the same way `http.Server` does. It
+allows 4 KB of slack on top, so 64 KB is the least it accepts. Bodies,
+later requests on the same connection, and tunnel bytes don't count.
+
+**Response headers.** Once the request has been sent, the target has 30
+seconds to send its response headers, `100 Continue` and other interim
+responses included. A target that accepts the connection and never answers
+gets `504`. The body has no total limit, as long as data keeps arriving.
+
+**Stalls.** Every read and write that moves data gets 30 seconds, and the
+clock restarts with each one, so a big download or upload is never cut
+while it moves. This covers writes to the client and the target, and reads
+of the request and response bodies. When one stalls:
+
+- **While the request is being sent:** a client that stops sending its
+  body, or a target that stops reading it. The client gets `502`.
+  `Request.Write` wraps any error from copying the body in a type that
+  hides the timeout, so goproxy can't tell it's one and answer `504`. The
+  log line keeps the text: `read tcp …: i/o timeout` when the client
+  stalled, `write tcp …: i/o timeout` when the target did.
+- **While the response body is being copied:** the status line is already
+  out, so nothing can be answered. The connection closes, and the client
+  sees a body shorter than promised.
+- **In a tunnel:** both connections close, so the other direction doesn't
+  wait forever.
+
+Reads in a tunnel don't get this timeout, because a quiet tunnel isn't
+stalled.
+
+**Connections.** `-max-conns` caps the clients served at once. Idle
+keep-alive connections (up to 60 seconds between requests) and open tunnels
+each hold a slot, and a browser with many tabs can hold dozens. A refused
+client gets `503` right away, because the accept loop never waits for a
+slot. A client outside `-allow` is still closed silently, before this
+check. `-max-conns 0` turns the limit off, and a negative value stops the
+proxy at startup.
+
+**Idle tunnels.** `-tunnel-idle 10m` closes a tunnel once no data has moved
+in either direction for 10 minutes. Data in either direction keeps both
+sides open, so a long download where the client sends nothing isn't cut.
+It's off by default, because browser tabs keep tunnels open for a long
+time. It takes Go durations (`90s`, `10m`, `1h`). A negative value stops
+the proxy at startup.
+
+> [!NOTE]
+> When goproxy answers `431` or `503` while the client is still sending,
+> the client may see "connection reset" instead of the status. Closing a
+> socket that still has unread data makes the OS send a reset, and goproxy
+> doesn't drain the connection first.
+
 ## Reading the log
 
 The proxy prints one line per event: the time, the method, the target, and
@@ -255,6 +325,10 @@ then the result.
 | `ERROR connection from … refused: not in -allow`                                     | Closed by `-allow`: the client's address isn't in the list               |
 | `CONNECT mail.example.com:25  403  CONNECT to port 25 not allowed`                   | Refused by `-connect-ports`                                              |
 | `GET http://localhost:3000/  403  dial tcp 127.0.0.1:3000: … 127.0.0.1 is forbidden` | Refused by the destination policy: the resolved IP isn't public          |
+| `ERROR request from … headers over 65536 bytes`                                      | Refused with `431`: request line plus headers over the limit             |
+| `GET http://example.com/  504  read tcp …: i/o timeout`                              | The target didn't send its response headers within 30 seconds            |
+| `ERROR connection from … refused: -max-conns 512 reached`                            | Refused with `503`: every connection slot is taken                       |
+| `CONNECT example.com:443  idle 30.0s, closing`                                       | Closed by `-tunnel-idle`; the `closed` line follows                      |
 | `ERROR …`                                                                            | An error not tied to one request, such as a malformed request            |
 
 With `-v`, each forwarded request also prints four header blocks:
@@ -284,6 +358,7 @@ client ──TCP──▶ goproxy (127.0.0.1:8080)
 `bufio.Reader` for the whole connection. Between requests the client has 60
 seconds to send the next one before the proxy closes the connection. With
 `-allow`, a client outside the list is closed before it gets a goroutine.
+When `-max-conns` clients are already connected, a new one gets `503`.
 
 **Plain HTTP forwarding**
 
@@ -314,16 +389,22 @@ seconds to send the next one before the proxy closes the connection. With
 
 **Errors and timeouts**
 
-| Situation                                                                        | Response              |
-| -------------------------------------------------------------------------------- | --------------------- |
-| Malformed request, non-absolute URL, non-`http` scheme, `CONNECT` without a port | `400 Bad Request`     |
-| `CONNECT` to a port outside `-connect-ports`                                     | `403 Forbidden`       |
-| The target resolves to a non-public address or one of the host's own             | `403 Forbidden`       |
-| Target unreachable (DNS failure, connection refused, no route)                   | `502 Bad Gateway`     |
-| Dialing the target took longer than 10 seconds                                   | `504 Gateway Timeout` |
+| Situation                                                                        | Response                              |
+| -------------------------------------------------------------------------------- | ------------------------------------- |
+| Malformed request, non-absolute URL, non-`http` scheme, `CONNECT` without a port | `400 Bad Request`                     |
+| `CONNECT` to a port outside `-connect-ports`                                     | `403 Forbidden`                       |
+| The target resolves to a non-public address or one of the host's own             | `403 Forbidden`                       |
+| Target unreachable (DNS failure, connection refused, no route)                   | `502 Bad Gateway`                     |
+| Dialing the target took longer than 10 seconds                                   | `504 Gateway Timeout`                 |
+| Request line plus headers over 64 KB                                             | `431 Request Header Fields Too Large` |
+| Every `-max-conns` slot is taken                                                 | `503 Service Unavailable`             |
+| The target didn't send its response headers within 30 seconds                    | `504 Gateway Timeout`                 |
+| A body stalled for 30 seconds while the request was being sent                   | `502 Bad Gateway`                     |
 
 After any error response the proxy closes the client connection. Tunnels have
-no idle limit, because a browser tab can keep one open for a long time.
+no idle limit unless `-tunnel-idle` is set, because a browser tab can keep
+one open for a long time. [Limits](#limits) covers the stall timeout and what
+happens when a response stalls halfway.
 
 ## Evidence
 
@@ -513,21 +594,34 @@ server for `CONNECT`), so they don't need internet access. They cover:
   name `localhost`, for forwarding and `CONNECT`, with a body that never
   shows the resolved IP and a target that never sees a connection; and
   `-allow-private` lifting the check.
+- **Limits:** the header budget (exactly at the limit, one request over it,
+  a request line that never ends, the budget starting over for each
+  request, bodies and tunnel bytes not counted); `504` for a target that
+  never answers or sends only `100 Continue`, while a slow body still gets
+  through; a stall in each direction (a target that goes quiet mid-body, a
+  client that stops reading, a client that stops sending its body, a target
+  that stops reading an upload, a client that stops reading a tunnel);
+  slow transfers that keep moving; keep-alive connections and quiet tunnels
+  not cut by the stall timeout; `-max-conns` refusing with `503`, freeing
+  the slot when a client leaves, and `0` meaning no limit; and
+  `-tunnel-idle` closing an idle tunnel and logging it once, while data in
+  either direction, even one way only, keeps it open.
 
 ## Project layout
 
-| File         | Responsibility                                                                 |
-| ------------ | ------------------------------------------------------------------------------ |
-| `main.go`    | Flags, the open-proxy check, listener, `Ctrl+C` / `SIGTERM` shutdown           |
-| `proxy.go`   | `Proxy` type, timeouts, dialing the target, mapping dial errors to 403/502/504 |
-| `conn.go`    | Accept loop, per-connection request loop, reading requests, error responses    |
-| `auth.go`    | `-auth` parsing, checking `Proxy-Authorization`, the `407` response            |
-| `allow.go`   | `-allow` parsing and checking client addresses against it                      |
-| `policy.go`  | Destination policy: `-connect-ports` and the check on each dialed IP           |
-| `forward.go` | Hop-by-hop header removal and plain HTTP forwarding                            |
-| `tunnel.go`  | `CONNECT` tunnel and bidirectional copy                                        |
-| `logging.go` | Log line format                                                                |
-| `*_test.go`  | Tests for each file, plus shared helpers in `helpers_test.go`                  |
+| File         | Responsibility                                                                                |
+| ------------ | --------------------------------------------------------------------------------------------- |
+| `main.go`    | Flags, the open-proxy check, listener, `Ctrl+C` / `SIGTERM` shutdown                          |
+| `proxy.go`   | `Proxy` type, timeouts, dialing the target, mapping upstream errors to 403/502/504            |
+| `conn.go`    | Accept loop with `-max-conns`, per-connection request loop, reading requests, error responses |
+| `auth.go`    | `-auth` parsing, checking `Proxy-Authorization`, the `407` response                           |
+| `allow.go`   | `-allow` parsing and checking client addresses against it                                     |
+| `policy.go`  | Destination policy: `-connect-ports` and the check on each dialed IP                          |
+| `forward.go` | Hop-by-hop header removal and plain HTTP forwarding                                           |
+| `tunnel.go`  | `CONNECT` tunnel, bidirectional copy and `-tunnel-idle`                                       |
+| `limits.go`  | Header cap (`headerLimiter`) and deadlines renewed on every read and write (`deadlineConn`)   |
+| `logging.go` | Log line format                                                                               |
+| `*_test.go`  | Tests for each file, plus shared helpers in `helpers_test.go`                                 |
 
 Reading HTTP requests goes through a single function (`readRequest`), so it
 can later be replaced by a hand-written parser without touching the rest.
@@ -538,8 +632,8 @@ Not supported yet, with the roadmap phase that plans it:
 
 - **Inspecting HTTPS content.** Tunnels are opaque. Reading HTTPS needs a
   local certificate authority and per-host certificates (MITM). _Phase 4._
-- A users file for authentication, and limits on header size, upstream
-  response time and concurrent connections. _Phase 1._
+- A users file for authentication. `-auth` takes a single user today.
+  _Phase 1 follow-up._
 - A configuration file, configurable timeouts, structured logs and graceful
   shutdown. _Phase 2._
 - Reusing connections to target servers, the `Via` header and WebSocket over
