@@ -53,6 +53,12 @@ type Proxy struct {
 	// long is. Tunnel reads are exempt: an open tunnel may sit idle for a
 	// long time.
 	StallTimeout time.Duration
+	// MaxConns caps the client connections served at once (-max-conns).
+	// When it's reached, a new connection gets 503 and is closed, so a
+	// flood of connections can't use up the host's file descriptors and
+	// memory. Idle keep-alive connections and open tunnels hold a slot.
+	// Zero means no limit.
+	MaxConns int
 	// Dial replaces the connection to the target. When nil, real TCP is
 	// used. Tests swap it to simulate failures that are hard to trigger,
 	// such as a timeout.
@@ -62,7 +68,8 @@ type Proxy struct {
 // NewProxy creates a Proxy with the defaults: CONNECT only to port 443,
 // 10 s to dial the target, 60 s of client inactivity between requests,
 // 64 KB of request line plus headers, 30 s for the target's response
-// headers and 30 s for any read or write to stall.
+// headers, 30 s for any read or write to stall and 512 concurrent client
+// connections.
 func NewProxy(log *Logger) *Proxy {
 	return new(Proxy{
 		Log:                   log,
@@ -72,6 +79,7 @@ func NewProxy(log *Logger) *Proxy {
 		MaxHeaderBytes:        64 << 10,
 		ResponseHeaderTimeout: 30 * time.Second,
 		StallTimeout:          30 * time.Second,
+		MaxConns:              512,
 	})
 }
 

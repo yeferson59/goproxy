@@ -32,6 +32,9 @@ func TestNewProxyDefaults(t *testing.T) {
 	if p.StallTimeout != 30*time.Second {
 		t.Errorf("StallTimeout = %v, want 30s", p.StallTimeout)
 	}
+	if p.MaxConns != 512 {
+		t.Errorf("MaxConns = %d, want 512", p.MaxConns)
+	}
 	if p.Verbose {
 		t.Errorf("Verbose should start as false")
 	}

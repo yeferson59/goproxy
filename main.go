@@ -20,6 +20,7 @@ func main() {
 	allowFlag := flag.String("allow", "", "only accept clients from these comma-separated CIDRs or IPs")
 	connectPortsFlag := flag.String("connect-ports", "443", "ports CONNECT may reach, comma-separated")
 	allowPrivate := flag.Bool("allow-private", false, "allow destinations on loopback, private, link-local and this host's own addresses")
+	maxConns := flag.Int("max-conns", 512, "maximum concurrent client connections (0 for no limit)")
 	flag.Parse()
 
 	// Checked before listening, so a bad value never leaves the port open
@@ -49,6 +50,12 @@ func main() {
 	connectPorts, err := parseConnectPortsFlag(*connectPortsFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "invalid -connect-ports:", err)
+
+		os.Exit(1)
+	}
+
+	if *maxConns < 0 {
+		fmt.Fprintln(os.Stderr, "invalid -max-conns: must be 0 or more")
 
 		os.Exit(1)
 	}
@@ -87,6 +94,7 @@ func main() {
 	p.Allow = allow
 	p.ConnectPorts = connectPorts
 	p.AllowPrivate = *allowPrivate
+	p.MaxConns = *maxConns
 
 	// Closing the listener makes Accept fail with net.ErrClosed, which Serve
 	// treats as a normal shutdown. Connections that are still open aren't

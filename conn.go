@@ -21,8 +21,16 @@ import (
 // single byte is read from it. The connection is closed without an
 // answer: any response, even a 403, would tell a scanner there is a
 // proxy on this port.
+//
+// With MaxConns set, each served client holds a slot in a semaphore
+// channel until handleConn returns. When every slot is taken, a new client
+// gets 503 and is closed right away; the accept loop never waits for a
+// slot, so it keeps answering. The 503 has a short write deadline, so a
+// client that doesn't read can't stall the loop either.
 func (p *Proxy) Serve(ln net.Listener) error {
 	defer ln.Close()
+
+	sem := make(chan struct{}, p.MaxConns)
 
 	for {
 		conn, err := ln.Accept()
@@ -42,7 +50,32 @@ func (p *Proxy) Serve(ln net.Listener) error {
 			continue
 		}
 
-		go p.handleConn(conn)
+		if p.MaxConns == 0 {
+			go p.handleConn(conn)
+
+			continue
+		}
+
+		select {
+		case sem <- struct{}{}:
+			go func() {
+				defer func() {
+					<-sem
+				}()
+
+				p.handleConn(conn)
+			}()
+		default:
+			conn.SetWriteDeadline(time.Now().Add(time.Second))
+
+			writeError(conn, http.StatusServiceUnavailable, "too many connections")
+
+			p.Log.Errorf("connection from %s refused: -max-conns %d reached", conn.RemoteAddr(), p.MaxConns)
+
+			conn.Close()
+
+			continue
+		}
 	}
 }
 

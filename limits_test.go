@@ -525,3 +525,83 @@ func TestTunnelReadsHaveNoStallTimeout(t *testing.T) {
 		t.Errorf("echo returned %q, want %q", got, "still here")
 	}
 }
+
+// --- -max-conns ---
+
+func TestMaxConns503(t *testing.T) {
+	addr, logs := startProxy(t, func(p *Proxy) { p.MaxConns = 1 })
+	// The first client connects and sends nothing: it holds the only slot.
+	rawConn(t, addr)
+
+	conn, br := rawConn(t, addr)
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	resp := readResponse(t, br, "GET")
+	readBody(t, resp.Body)
+	if resp.StatusCode != 503 {
+		t.Errorf("StatusCode = %d, want 503", resp.StatusCode)
+	}
+	expectClosed(t, br)
+	waitForLog(t, logs, "-max-conns 1 reached")
+}
+
+// probe connects, sends nothing and reads until the proxy closes. A
+// refused client gets a 503 first; a served one is closed after
+// IdleTimeout without a byte. Sending nothing matters: a refused client
+// that had sent a request could see a reset instead of the 503.
+func probe(t *testing.T, addr string) string {
+	t.Helper()
+	conn, _ := rawConn(t, addr)
+	defer conn.Close()
+	b, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	return string(b)
+}
+
+// The slot has to come back when a connection ends, or the proxy would
+// refuse everyone after MaxConns clients had come and gone.
+func TestMaxConnsFreesSlot(t *testing.T) {
+	addr, _ := startProxy(t, func(p *Proxy) {
+		p.MaxConns = 1
+		p.IdleTimeout = 200 * time.Millisecond
+	})
+	first, _ := rawConn(t, addr)
+	if got := probe(t, addr); !strings.HasPrefix(got, "HTTP/1.1 503") {
+		t.Fatalf("second client got %q, want a 503 while the first holds the only slot", got)
+	}
+
+	first.Close()
+
+	// The slot is freed in the proxy's goroutine once it sees the close,
+	// so a client right after may still be refused for a moment.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := probe(t, addr)
+		if got == "" {
+			return
+		}
+		if !strings.HasPrefix(got, "HTTP/1.1 503") {
+			t.Fatalf("got %q, want a 503 or a silent close after IdleTimeout", got)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("still refused 2s after the only client left: the slot was never freed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// MaxConns = 0 means no limit, not no connections. A nil semaphore
+// channel in a select with a default case would refuse every client.
+func TestMaxConnsZeroMeansNoLimit(t *testing.T) {
+	addr, _ := startProxy(t, func(p *Proxy) {
+		p.MaxConns = 0
+		p.IdleTimeout = 200 * time.Millisecond
+	})
+	rawConn(t, addr)
+	rawConn(t, addr)
+
+	if got := probe(t, addr); got != "" {
+		t.Fatalf("third client got %q, want to be served (closed silently after IdleTimeout)", got)
+	}
+}
