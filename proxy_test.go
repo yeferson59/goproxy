@@ -35,6 +35,9 @@ func TestNewProxyDefaults(t *testing.T) {
 	if p.MaxConns != 512 {
 		t.Errorf("MaxConns = %d, want 512", p.MaxConns)
 	}
+	if p.TunnelIdle != 0 {
+		t.Errorf("TunnelIdle = %v, want 0 (idle tunnels stay open by default)", p.TunnelIdle)
+	}
 	if p.Verbose {
 		t.Errorf("Verbose should start as false")
 	}

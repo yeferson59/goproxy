@@ -23,6 +23,53 @@ func closeWrite(c net.Conn) {
 	v.CloseWrite()
 }
 
+// isReadTimeout reports whether err is a read that hit its deadline. In a
+// tunnel only -tunnel-idle sets read deadlines, so that's an idle close; a
+// write that times out (StallTimeout) is something else and doesn't count.
+func isReadTimeout(err error) bool {
+	var opErr *net.OpError
+
+	if errors.As(err, &opErr) && opErr.Op == "read" && opErr.Timeout() {
+		return true
+	}
+
+	return false
+}
+
+// notice wraps one of the tunnel's two sources and, whenever a Read brings
+// data, pushes the read deadline of both connections TunnelIdle into the
+// future. Both, because the deadline is shared: during a download only
+// the target sends, and the copy reading from the quiet client must not
+// time out while data is still flowing the other way. SetReadDeadline
+// also moves the deadline of a Read already blocked in the other copy.
+type notice struct {
+	r      io.Reader
+	client net.Conn
+	up     net.Conn
+	idle   time.Duration
+}
+
+// NewNotice returns a notice that reads from r and keeps client's and up's
+// read deadlines idle ahead of the last data seen.
+func NewNotice(r io.Reader, client, up net.Conn, idle time.Duration) *notice {
+	return new(notice{r: r, client: client, up: up, idle: idle})
+}
+
+// Read reads from r and, if any bytes came, extends both deadlines. A Read
+// that brings nothing, such as the timeout itself, extends nothing.
+func (n *notice) Read(p []byte) (int, error) {
+	nr, err := n.r.Read(p)
+
+	if nr > 0 {
+		idle := time.Now().Add(n.idle)
+
+		n.client.SetReadDeadline(idle)
+		n.up.SetReadDeadline(idle)
+	}
+
+	return nr, err
+}
+
 // tunnel serves a CONNECT: it dials req.Host ("host:port"; without a port
 // the client gets 400; with a port outside ConnectPorts, 403 before anything
 // is dialed), replies "200 Connection Established" and copies raw
@@ -36,9 +83,10 @@ func closeWrite(c net.Conn) {
 // other side. When a copy fails instead, for example a write that stalls
 // for StallTimeout because the other side stopped reading, it closes both
 // connections: the other copy is blocked in a Read that would otherwise
-// wait forever. Tunnel reads have no timeout, because a browser tab can
-// keep one open for a long time. handleConn closes client when tunnel
-// returns.
+// wait forever. Tunnel reads have no timeout unless -tunnel-idle is set,
+// because a browser tab can keep one open for a long time; with it, data in
+// either direction keeps both sides open, and an idle close is logged once
+// before the totals. handleConn closes client when tunnel returns.
 func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	target := req.Host
 	host, port, err := net.SplitHostPort(target)
@@ -101,13 +149,22 @@ func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	start := time.Now()
 
 	var upBytes, downBytes int64
+	var upErr, downErr error
 	var wg sync.WaitGroup
+	var downSrc io.Reader = upc
+	var upSrc io.Reader = br
+
+	if p.TunnelIdle > 0 {
+		client.SetReadDeadline(time.Now().Add(p.TunnelIdle))
+		up.SetReadDeadline(time.Now().Add(p.TunnelIdle))
+
+		downSrc = NewNotice(upc, client, up, p.TunnelIdle)
+		upSrc = NewNotice(br, client, up, p.TunnelIdle)
+	}
 
 	wg.Go(func() {
-		var err error
-
-		downBytes, err = io.Copy(client, upc)
-		if err != nil {
+		downBytes, downErr = io.Copy(client, downSrc)
+		if downErr != nil {
 			client.Close()
 			up.Close()
 
@@ -118,10 +175,8 @@ func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	})
 
 	wg.Go(func() {
-		var err error
-
-		upBytes, err = io.Copy(upc, br)
-		if err != nil {
+		upBytes, upErr = io.Copy(upc, upSrc)
+		if upErr != nil {
 			client.Close()
 			up.Close()
 
@@ -132,6 +187,10 @@ func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 	})
 
 	wg.Wait()
+
+	if isReadTimeout(upErr) || isReadTimeout(downErr) {
+		p.Log.TunnelIdleClose(target, p.TunnelIdle)
+	}
 
 	p.Log.TunnelClosed(target, upBytes, downBytes, time.Since(start))
 }

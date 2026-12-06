@@ -57,6 +57,8 @@ func TestLoggerLines(t *testing.T) {
 			l.TunnelClosed("www.google.com:443", 49152, 1258291, 3100*time.Millisecond)
 		},
 			"14:02:11 CONNECT www.google.com:443        closed  48KB↑ 1.2MB↓  3.1s\n"},
+		{"tunnel idle close", func(l *Logger) { l.TunnelIdleClose("www.google.com:443", 30*time.Second) },
+			"14:02:11 CONNECT www.google.com:443        idle 30.0s, closing\n"},
 		{"error", func(l *Logger) { l.Errorf("malformed request from %s", "127.0.0.1:5000") },
 			"14:02:11 ERROR   malformed request from 127.0.0.1:5000\n"},
 	}

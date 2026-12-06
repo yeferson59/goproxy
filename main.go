@@ -21,6 +21,7 @@ func main() {
 	connectPortsFlag := flag.String("connect-ports", "443", "ports CONNECT may reach, comma-separated")
 	allowPrivate := flag.Bool("allow-private", false, "allow destinations on loopback, private, link-local and this host's own addresses")
 	maxConns := flag.Int("max-conns", 512, "maximum concurrent client connections (0 for no limit)")
+	tunnelIdle := flag.Duration("tunnel-idle", 0, "close a CONNECT tunnel after this long with no data either way (0 for never)")
 	flag.Parse()
 
 	// Checked before listening, so a bad value never leaves the port open
@@ -60,6 +61,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *tunnelIdle < 0 {
+		fmt.Fprintln(os.Stderr, "invalid -tunnel-idle: must be 0 or more")
+
+		os.Exit(1)
+	}
+
 	// -addr is resolved once, and both the open-proxy check and the listener
 	// use that address, so what gets checked is what gets bound. The check
 	// runs before listening, so a refusal never opens the port. With -open
@@ -95,6 +102,7 @@ func main() {
 	p.ConnectPorts = connectPorts
 	p.AllowPrivate = *allowPrivate
 	p.MaxConns = *maxConns
+	p.TunnelIdle = *tunnelIdle
 
 	// Closing the listener makes Accept fail with net.ErrClosed, which Serve
 	// treats as a normal shutdown. Connections that are still open aren't

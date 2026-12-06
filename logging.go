@@ -57,6 +57,13 @@ func (l *Logger) TunnelClosed(target string, up, down int64, elapsed time.Durati
 	l.line("CONNECT", target, fmt.Sprintf("closed  %s↑ %s↓  %s", formatBytes(up), formatBytes(down), formatDuration(elapsed)))
 }
 
+// TunnelIdleClose logs that a tunnel is being closed because no data moved
+// either way for idle (-tunnel-idle). TunnelClosed follows with the totals,
+// so this line is what tells an idle close apart from a normal one.
+func (l *Logger) TunnelIdleClose(target string, idle time.Duration) {
+	l.line("CONNECT", target, "idle "+formatDuration(idle)+", closing")
+}
+
 // Headers dumps the headers under a title, one line per value. It's used
 // with -v to see what changes at each hop.
 //

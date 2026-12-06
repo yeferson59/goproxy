@@ -605,3 +605,81 @@ func TestMaxConnsZeroMeansNoLimit(t *testing.T) {
 		t.Fatalf("third client got %q, want to be served (closed silently after IdleTimeout)", got)
 	}
 }
+
+// --- -tunnel-idle ---
+
+func TestTunnelIdleCloses(t *testing.T) {
+	addr, logs := startProxy(t, func(p *Proxy) { p.TunnelIdle = 200 * time.Millisecond })
+	conn, br := connect(t, addr, echoServer(t), "")
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	expectClosed(t, br)
+	waitForLog(t, logs, "idle 200ms, closing")
+}
+
+// A byte every 100 ms, for 900 ms in all, keeps a tunnel with a 300 ms
+// idle timeout open.
+func TestTunnelIdleKeptOpenByTraffic(t *testing.T) {
+	addr, _ := startProxy(t, func(p *Proxy) { p.TunnelIdle = 300 * time.Millisecond })
+	conn, br := connect(t, addr, echoServer(t), "")
+
+	for i := range 9 {
+		time.Sleep(100 * time.Millisecond)
+		io.WriteString(conn, "x")
+		if got := readN(t, br, 1); got != "x" {
+			t.Fatalf("echo %d returned %q, want %q", i+1, got, "x")
+		}
+	}
+}
+
+// Only the target sends, as in a long download. The client side is quiet
+// the whole time, so the idle deadline has to be shared: data going down
+// must keep the upstream read from timing out too.
+func TestTunnelIdleOneWayTraffic(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		ln.Close()
+	})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for range 9 {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := conn.Write([]byte("x")); err != nil {
+				return
+			}
+		}
+		<-done
+	}()
+	addr, _ := startProxy(t, func(p *Proxy) { p.TunnelIdle = 300 * time.Millisecond })
+	conn, br := connect(t, addr, ln.Addr().String(), "")
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if got := readN(t, br, 9); got != "xxxxxxxxx" {
+		t.Errorf("got %q, want 9 x's", got)
+	}
+	// Once the target stops sending, the tunnel is idle and has to close.
+	expectClosed(t, br)
+}
+
+// Both copies time out at the same moment; the idle line must still be
+// logged once per tunnel, not once per copy.
+func TestTunnelIdleLoggedOnce(t *testing.T) {
+	addr, logs := startProxy(t, func(p *Proxy) { p.TunnelIdle = 200 * time.Millisecond })
+	conn, br := connect(t, addr, echoServer(t), "")
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	expectClosed(t, br)
+	waitForLog(t, logs, "closed  ")
+	if n := strings.Count(logs.String(), "idle 200ms, closing"); n != 1 {
+		t.Errorf("idle line logged %d times, want 1; log:\n%s", n, logs.String())
+	}
+}

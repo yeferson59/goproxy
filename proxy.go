@@ -59,6 +59,12 @@ type Proxy struct {
 	// memory. Idle keep-alive connections and open tunnels hold a slot.
 	// Zero means no limit.
 	MaxConns int
+	// TunnelIdle closes a CONNECT tunnel when no data moves in either
+	// direction for this long (-tunnel-idle). Data in either direction
+	// keeps both sides open, so a long download where the client sends
+	// nothing isn't cut. Zero, the default, means a tunnel is never closed
+	// for being idle: a browser tab can keep one open for hours.
+	TunnelIdle time.Duration
 	// Dial replaces the connection to the target. When nil, real TCP is
 	// used. Tests swap it to simulate failures that are hard to trigger,
 	// such as a timeout.
