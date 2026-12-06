@@ -295,6 +295,13 @@ slot. A client outside `-allow` is still closed silently, before this
 check. `-max-conns 0` turns the limit off, and a negative value stops the
 proxy at startup.
 
+> [!WARNING]
+> A slot is taken when the connection is accepted, before `-auth` is
+> checked. On a public server that relies on `-auth` alone, one host can
+> open 512 connections, send nothing, and keep everyone else out with
+> `503`. Use `-allow` or a firewall there, so only known clients can take a
+> slot. A per-client cap is planned for Phase 2.
+
 **Idle tunnels.** `-tunnel-idle 10m` closes a tunnel once no data has moved
 in either direction for 10 minutes. Data in either direction keeps both
 sides open, so a long download where the client sends nothing isn't cut.
@@ -634,8 +641,8 @@ Not supported yet, with the roadmap phase that plans it:
   local certificate authority and per-host certificates (MITM). _Phase 4._
 - A users file for authentication. `-auth` takes a single user today.
   _Phase 1 follow-up._
-- A configuration file, configurable timeouts, structured logs and graceful
-  shutdown. _Phase 2._
+- A configuration file, configurable timeouts, structured logs, graceful
+  shutdown, and a per-client connection cap. _Phase 2._
 - Reusing connections to target servers, the `Via` header and WebSocket over
   `ws://`. _Phase 3._
 - SOCKS5, caching, filtering, chaining to another proxy and HTTP/2.

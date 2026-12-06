@@ -70,6 +70,7 @@ by a phase below.
 | Log lines don't say which client made a request. `-v` header blocks from concurrent requests can interleave, because each `Headers` call takes the lock on its own. | `logging.go:61` | 2 |
 | Shutdown only closes the listener. Open tunnels are cut when the process exits, including on `systemctl restart`. | `main.go` | 2 |
 | Timeouts are hard-coded. | `proxy.go:28` | 2 |
+| `-max-conns` slots are taken at accept, before authentication. One host that opens 512 idle connections keeps everyone else out of a server that relies on `-auth` alone. Found in the review of the limits work. | `conn.go` (`Serve`) | 2 |
 | No `Via` header. RFC 9110 §7.6.3 requires proxies to add one. | `forward.go` | 3 |
 
 The gaps marked Phases 0 and 1 are fixed. They stay listed as the record of
@@ -183,6 +184,14 @@ marked Phase 1 can be reproduced. *Met on 2026-12-06.*
   exits immediately.
   - *Teaches:* tracking connections with `sync.WaitGroup`, and cancellation
     with `context`.
+- [ ] **Per-client connection cap.** Add `-max-conns-per-ip` (for example,
+  32), so one address can't take every `-max-conns` slot. Slots are taken
+  at accept, before `-auth` runs, so today a single host with 512 idle
+  connections locks everyone out of a server that relies on `-auth` alone.
+  Count open connections per client IP in a map behind a mutex, and refuse
+  the excess with `503`, as `-max-conns` does.
+  - *Teaches:* why a limit that runs before authentication needs a
+    per-source dimension, or it becomes the attack.
 - [ ] **Configuration.** Add flags for the dial, idle and response-header
   timeouts. Once flags multiply (users, allowlists, policies), add a JSON
   config file (`-config goproxy.json`, read with `encoding/json`). Flags
