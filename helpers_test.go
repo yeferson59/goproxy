@@ -43,7 +43,8 @@ func startProxy(t *testing.T, configure func(*Proxy)) (addr string, logs *syncBu
 
 // startProxyOn is startProxy listening on laddr, for the tests that need
 // another address, such as 0.0.0.0. The timeouts are shorter than the real
-// ones, so a failing test doesn't hang for a minute. The destination policy
+// ones, so a failing test doesn't hang for a minute; the tests of a timeout
+// set their own, shorter still, in configure. The destination policy
 // is off, because the test targets listen on 127.0.0.1 on random ports;
 // the tests of the policy turn it back on in configure.
 func startProxyOn(t *testing.T, laddr string, configure func(*Proxy)) (addr string, logs *syncBuffer) {
@@ -56,6 +57,7 @@ func startProxyOn(t *testing.T, laddr string, configure func(*Proxy)) (addr stri
 	p := NewProxy(NewLogger(logs))
 	p.DialTimeout = 2 * time.Second
 	p.IdleTimeout = 5 * time.Second
+	p.ResponseHeaderTimeout = 2 * time.Second
 	p.ConnectPorts = nil
 	p.AllowPrivate = true
 	if configure != nil {
@@ -135,6 +137,47 @@ func waitForLog(t *testing.T, logs *syncBuffer, substr string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("log doesn't contain %q; full log:\n%s", substr, logs.String())
+}
+
+// stallingTarget is a target that reads each request's headers, writes
+// reply (which may be empty) and then holds the connection open without
+// reading or writing anything else until the test ends: a server that
+// hangs halfway through a response, or never answers at all.
+func stallingTarget(t *testing.T, reply string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		ln.Close()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == "\r\n" {
+						break
+					}
+				}
+				io.WriteString(conn, reply)
+				<-done
+			}()
+		}
+	}()
+	return ln.Addr().String()
 }
 
 // readBody reads and closes a complete body.

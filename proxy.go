@@ -41,6 +41,11 @@ type Proxy struct {
 	// client that sends more gets 431, so it can't make the proxy buffer an
 	// endless header block. Bodies and tunnel bytes don't count.
 	MaxHeaderBytes int
+	// ResponseHeaderTimeout limits how long the target may take to send its
+	// response headers once the request has been written. A target that
+	// accepts the connection and never answers would otherwise hold the
+	// client and a goroutine forever. It doesn't cover the body.
+	ResponseHeaderTimeout time.Duration
 	// Dial replaces the connection to the target. When nil, real TCP is
 	// used. Tests swap it to simulate failures that are hard to trigger,
 	// such as a timeout.
@@ -48,15 +53,17 @@ type Proxy struct {
 }
 
 // NewProxy creates a Proxy with the defaults: CONNECT only to port 443,
-// 10 s to dial the target, 60 s of client inactivity between requests and
-// 64 KB of request line plus headers.
+// 10 s to dial the target, 60 s of client inactivity between requests,
+// 64 KB of request line plus headers and 30 s for the target's response
+// headers.
 func NewProxy(log *Logger) *Proxy {
 	return new(Proxy{
-		Log:            log,
-		ConnectPorts:   []int{443},
-		DialTimeout:    10 * time.Second,
-		IdleTimeout:    60 * time.Second,
-		MaxHeaderBytes: 64 << 10,
+		Log:                   log,
+		ConnectPorts:          []int{443},
+		DialTimeout:           10 * time.Second,
+		IdleTimeout:           60 * time.Second,
+		MaxHeaderBytes:        64 << 10,
+		ResponseHeaderTimeout: 30 * time.Second,
 	})
 }
 
@@ -78,11 +85,12 @@ func (p *Proxy) dial(addr string) (net.Conn, error) {
 	return dialer.Dial("tcp", addr)
 }
 
-// statusForDialError maps a failure to reach the target to the status code
-// the client sees: 403 if the destination policy refused the address, 504
-// if the dial timed out, 502 for everything else (DNS, connection refused,
-// network unreachable).
-func statusForDialError(err error) int {
+// statusForUpstreamError maps a failure to reach or talk to the target to
+// the status code the client sees: 403 if the destination policy refused
+// the address, 504 if dialing, writing the request or waiting for the
+// response headers timed out, 502 for everything else (DNS, connection
+// refused, network unreachable, an invalid response).
+func statusForUpstreamError(err error) int {
 	// net.Error is the interface Go's network errors implement.
 	// Timeout() tells "the target didn't answer in time" apart from "the
 	// target said no" or "the name doesn't exist".

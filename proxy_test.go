@@ -26,6 +26,9 @@ func TestNewProxyDefaults(t *testing.T) {
 	if p.MaxHeaderBytes != 64<<10 {
 		t.Errorf("MaxHeaderBytes = %d, want %d (64 KB)", p.MaxHeaderBytes, 64<<10)
 	}
+	if p.ResponseHeaderTimeout != 30*time.Second {
+		t.Errorf("ResponseHeaderTimeout = %v, want 30s", p.ResponseHeaderTimeout)
+	}
 	if p.Verbose {
 		t.Errorf("Verbose should start as false")
 	}
@@ -46,7 +49,7 @@ func TestNewProxyDefaults(t *testing.T) {
 	}
 }
 
-func TestStatusForDialError(t *testing.T) {
+func TestStatusForUpstreamError(t *testing.T) {
 	timeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	dns := &net.DNSError{Err: "no such host", Name: "nothere.invalid", IsNotFound: true}
 	// What the dialer returns when Control refuses the address: the policy's
@@ -61,10 +64,12 @@ func TestStatusForDialError(t *testing.T) {
 		{"dns", dns, 502},
 		{"connection refused", errors.New("connection refused"), 502},
 		{"forbidden destination", forbidden, 403},
+		// What a read past the response-header deadline returns.
+		{"read timeout", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, 504},
 	}
 	for _, c := range cases {
-		if got := statusForDialError(c.err); got != c.want {
-			t.Errorf("%s: statusForDialError = %d, want %d", c.name, got, c.want)
+		if got := statusForUpstreamError(c.err); got != c.want {
+			t.Errorf("%s: statusForUpstreamError = %d, want %d", c.name, got, c.want)
 		}
 	}
 }

@@ -70,7 +70,7 @@ func (p *Proxy) tunnel(client net.Conn, br *bufio.Reader, req *http.Request) {
 
 	up, err := p.dial(addr)
 	if err != nil {
-		status := statusForDialError(err)
+		status := statusForUpstreamError(err)
 
 		if status == http.StatusForbidden {
 			writeError(client, status, errForbiddenDestination.Error())

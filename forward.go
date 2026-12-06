@@ -39,8 +39,9 @@ func removeHopByHop(h http.Header) {
 // it afterwards. That's the simplest flow to follow, at the cost of a TCP
 // handshake per request. Errors are answered by the proxy itself: 400 for a
 // URL that isn't absolute http://, 403 when the destination policy refuses
-// the address, 502 or 504 when the target can't be reached, and 502 when it
-// doesn't send a valid response.
+// the address, 502 or 504 when the target can't be reached, 504 when it
+// doesn't send its response headers within ResponseHeaderTimeout, and 502
+// when it doesn't send a valid response.
 func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 	start := time.Now()
 	target := req.URL.String()
@@ -78,7 +79,7 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 
 	up, err := p.dial(addr)
 	if err != nil {
-		status := statusForDialError(err)
+		status := statusForUpstreamError(err)
 
 		if status == http.StatusForbidden {
 			writeError(client, status, errForbiddenDestination.Error())
@@ -97,12 +98,16 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 	// ("GET http://host/path HTTP/1.1"), which is how the client talked to the
 	// proxy. Going from one form to the other is part of the proxy's job.
 	if err := req.Write(up); err != nil {
-		writeError(client, http.StatusBadGateway, err.Error())
+		status := statusForUpstreamError(err)
 
-		p.Log.HTTPError(req.Method, target, http.StatusBadGateway, err)
+		writeError(client, status, err.Error())
+
+		p.Log.HTTPError(req.Method, target, status, err)
 
 		return keepAlive
 	}
+
+	up.SetReadDeadline(time.Now().Add(p.ResponseHeaderTimeout))
 
 	upBr := bufio.NewReader(up)
 
@@ -116,12 +121,16 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 	}
 
 	if err != nil {
-		writeError(client, http.StatusBadGateway, err.Error())
+		status := statusForUpstreamError(err)
+		writeError(client, status, err.Error())
 
-		p.Log.HTTPError(req.Method, target, http.StatusBadGateway, err)
+		p.Log.HTTPError(req.Method, target, status, err)
 
 		return keepAlive
 	}
+
+	up.SetReadDeadline(time.Time{})
+
 	defer resp.Body.Close()
 
 	if p.Verbose {

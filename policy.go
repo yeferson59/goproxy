@@ -121,7 +121,7 @@ func isLocalAddr(ip net.IP, addrs []net.Addr) bool {
 }
 
 // errForbiddenDestination marks a dial refused by the destination policy.
-// statusForDialError turns it into 403, and the client gets a fixed body,
+// statusForUpstreamError turns it into 403, and the client gets a fixed body,
 // so it never learns which IP a host name resolved to.
 var errForbiddenDestination = errors.New("destination not allowed")
 

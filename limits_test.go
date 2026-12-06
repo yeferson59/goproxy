@@ -2,8 +2,11 @@ package main
 
 import (
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // headerBudget is what handleConn allows for one request's line and
@@ -161,5 +164,67 @@ func TestTunnelCarriesMoreThanHeaderCap(t *testing.T) {
 
 	if got := readN(t, br, len(data)); got != data {
 		t.Errorf("echo returned %d different bytes, want the %d sent", len(got), len(data))
+	}
+}
+
+// --- Response-header timeout ---
+
+func TestResponseHeaderTimeout504(t *testing.T) {
+	target := stallingTarget(t, "")
+	addr, logs := startProxy(t, func(p *Proxy) { p.ResponseHeaderTimeout = 200 * time.Millisecond })
+	conn, br := rawConn(t, addr)
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	io.WriteString(conn, "GET http://"+target+"/ HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+
+	resp := readResponse(t, br, "GET")
+	readBody(t, resp.Body)
+	if resp.StatusCode != 504 {
+		t.Errorf("StatusCode = %d, want 504", resp.StatusCode)
+	}
+	waitForLog(t, logs, " 504  ")
+}
+
+// Interim 1xx responses don't count as the response: a target that sends
+// 100 Continue and then nothing is still a target that never answered.
+func TestResponseHeaderTimeoutCoversInterim(t *testing.T) {
+	target := stallingTarget(t, "HTTP/1.1 100 Continue\r\n\r\n")
+	addr, _ := startProxy(t, func(p *Proxy) { p.ResponseHeaderTimeout = 200 * time.Millisecond })
+	conn, br := rawConn(t, addr)
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	io.WriteString(conn, "GET http://"+target+"/ HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+
+	resp := readResponse(t, br, "GET")
+	readBody(t, resp.Body)
+	if resp.StatusCode != 504 {
+		t.Errorf("StatusCode = %d, want 504", resp.StatusCode)
+	}
+}
+
+// The timeout ends with the headers: a body that keeps arriving for longer
+// than ResponseHeaderTimeout isn't cut.
+func TestResponseHeaderTimeoutSparesSlowBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "a")
+		w.(http.Flusher).Flush()
+		for range 5 {
+			time.Sleep(100 * time.Millisecond)
+			io.WriteString(w, "a")
+			w.(http.Flusher).Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	addr, _ := startProxy(t, func(p *Proxy) { p.ResponseHeaderTimeout = 200 * time.Millisecond })
+
+	resp, err := proxyClient(t, addr, nil).Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 {
+		t.Errorf("StatusCode = %d, want 200", resp.StatusCode)
+	}
+	if body := readBody(t, resp.Body); body != "aaaaaa" {
+		t.Errorf("body = %q, want %q", body, "aaaaaa")
 	}
 }
