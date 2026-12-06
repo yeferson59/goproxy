@@ -285,8 +285,10 @@ func expectReadTimeout(t *testing.T, c net.Conn, why string) {
 
 // floodingTarget is a target that writes 32 KB chunks as fast as it can
 // until a write fails, then closes stopped. With httpReply it first reads
-// the request's headers and sends the head of a 1 GB response; without it,
-// it floods right after accepting, as the far end of a tunnel.
+// the request's headers and answers with an endless chunked body; without
+// it, it floods raw bytes right after accepting, as the far end of a
+// tunnel. The body has no end on purpose: a proxy that read it to the end
+// before giving up, as net/http's body.Close does, would never stop.
 func floodingTarget(t *testing.T, httpReply bool) (addr string, stopped <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -313,9 +315,13 @@ func floodingTarget(t *testing.T, httpReply bool) (addr string, stopped <-chan s
 					break
 				}
 			}
-			io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n")
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
 		}
 		chunk := make([]byte, 32<<10)
+		if httpReply {
+			// One chunk of 0x8000 bytes, framed, repeated forever.
+			chunk = append([]byte("8000\r\n"), append(chunk, "\r\n"...)...)
+		}
 		for {
 			if _, err := conn.Write(chunk); err != nil {
 				return
@@ -434,17 +440,26 @@ func TestForwardClientStallsBody502(t *testing.T) {
 // A target that never reads the upload. The client keeps writing, so the
 // proxy's writes to the target are what stall. The proxy answers while the
 // client is still sending, which can turn the response into a reset, so
-// the test reads the log instead.
+// the test reads the log instead. Once the write stalls, the proxy must
+// stop reading the upload too: socket buffers hold a few MB, so a client
+// that got the whole 64 MB body out was read into nothing (net/http's
+// body.Close drains what's left) instead of being cut off.
 func TestForwardTargetStopsReadingUpload(t *testing.T) {
+	const size = 64 << 20
 	target := stallingTarget(t, "")
 	addr, logs := startProxy(t, func(p *Proxy) { p.StallTimeout = 300 * time.Millisecond })
 	conn, _ := rawConn(t, addr)
 
 	io.WriteString(conn, "POST http://"+target+"/ HTTP/1.1\r\nHost: "+target+"\r\nContent-Length: 67108864\r\n\r\n")
+	written := make(chan int, 1)
 	go func() {
+		n := 0
 		chunk := make([]byte, 64<<10)
 		for {
-			if _, err := conn.Write(chunk); err != nil {
+			m, err := conn.Write(chunk)
+			n += m
+			if err != nil {
+				written <- n
 				return
 			}
 		}
@@ -453,6 +468,9 @@ func TestForwardTargetStopsReadingUpload(t *testing.T) {
 	waitForLog(t, logs, " 502  ")
 	if !strings.Contains(logs.String(), "write tcp") {
 		t.Errorf("log doesn't show the stalled write to the target:\n%s", logs.String())
+	}
+	if n := <-written; n >= size {
+		t.Errorf("client got %d bytes out, the whole %d-byte body: the proxy kept reading the upload after the target stalled", n, size)
 	}
 }
 

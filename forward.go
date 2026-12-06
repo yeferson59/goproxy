@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -102,6 +103,16 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 
 	upc := NewDeadlineConn(up, p.StallTimeout)
 
+	// Request.Write closes the body when it's done, and closing a body read
+	// by http.ReadRequest reads whatever is left of it into io.Discard. When
+	// writing to the target fails, that would go on reading the client's
+	// upload into nothing before the 502. The client connection is closed
+	// after an error anyway, so closing must do nothing. NoBody stays as it
+	// is: Write compares against it to tell "no body" from "unknown length".
+	if req.Body != nil && req.Body != http.NoBody {
+		req.Body = io.NopCloser(req.Body)
+	}
+
 	// Write sends the request in origin form ("GET /path HTTP/1.1"), which is
 	// how you talk to a server. WriteProxy would send it in absolute form
 	// ("GET http://host/path HTTP/1.1"), which is how the client talked to the
@@ -140,7 +151,13 @@ func (p *Proxy) forward(client net.Conn, req *http.Request) (keepAlive bool) {
 
 	upc.readTimeout = p.StallTimeout
 
-	defer resp.Body.Close()
+	// Closing the response body would read the rest of it into io.Discard,
+	// and resp.Write closes it even when writing to the client fails: a
+	// client that stops reading would keep the proxy downloading from the
+	// target for as long as the target sends. That drain is how
+	// http.Transport reuses connections; this one is never reused, and the
+	// deferred up.Close is what releases it.
+	resp.Body = io.NopCloser(resp.Body)
 
 	if p.Verbose {
 		p.Log.Headers("response from target", resp.Header)
